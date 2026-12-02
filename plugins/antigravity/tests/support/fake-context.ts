@@ -75,9 +75,11 @@ export interface FakeContext {
   /** Writes to this key reject; `undefined` clears the fault. */
   failWrites(key: string | undefined): void;
   failReads(key: string | undefined): void;
+  holdRemoves(key: string, until: Promise<void>): void;
   holdReads(key: string, until: Promise<void>): void;
   /** Writes to this key wait for `until` before they land. */
-  holdWrites(key: string, until: Promise<void>): void;
+  holdWrites(key: string, until: Promise<void>, entered?: () => void): void;
+  readonly writeAttempts: readonly { readonly key: string; readonly value: StorageValue }[];
 }
 
 export interface FakeContextOptions {
@@ -101,6 +103,7 @@ export interface FakeIntegration {
   readonly connections: readonly ConnectionInfo[];
   readonly methods: readonly { readonly id: string; readonly type: "external"; readonly label: string }[];
   readonly statusCalls: readonly { readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }[];
+  readonly statusAttempts: readonly { readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }[];
   readonly name: string | undefined;
   gated(): boolean;
   readonly connectCalls: readonly string[];
@@ -125,6 +128,7 @@ function createIntegrationFake(register: (name: string) => Registration, connect
   const callbacks: ((editor: IntegrationEditor) => void)[] = [];
   const methods: { id: string; type: "external"; label: string }[] = [];
   const statusCalls: { connection: ConnectionInfo; status: ConnectionStatus | undefined }[] = [];
+  const statusAttempts: { connection: ConnectionInfo; status: ConnectionStatus | undefined }[] = [];
   const connectCalls: string[] = [];
   const integrations = new Map<string, { name: string; methods: typeof methods }>();
   let name: string | undefined;
@@ -209,6 +213,7 @@ function createIntegrationFake(register: (name: string) => Registration, connect
           : { type: connection.type, name: connection.name };
       },
       status: async ({ connection, status }) => {
+        statusAttempts.push({ connection, status });
         statusEntered?.();
         await statusHold;
         if (statusFails) throw new Error("status failed");
@@ -228,7 +233,7 @@ function createIntegrationFake(register: (name: string) => Registration, connect
   return {
     api,
     inspection: {
-      connections, methods, statusCalls, connectCalls,
+      connections, methods, statusCalls, statusAttempts, connectCalls,
       get name() { return name; },
       get reloadsDuringTransform() { return reloadsDuringTransform; },
       get reloadCalls() { return reloadCalls; },
@@ -308,7 +313,10 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   let failedWriteKey: string | undefined;
   let failedReadKey: string | undefined;
   const heldWrites = new Map<string, Promise<void>>();
+  const writeEntries = new Map<string, () => void>();
+  const writeAttempts: { key: string; value: StorageValue }[] = [];
   const heldReads = new Map<string, Promise<void>>();
+  const heldRemoves = new Map<string, Promise<void>>();
 
   const register = (name: string): Registration => {
     if (name === options.rejectRegistration) throw new Error(`The ${name} registration failed`);
@@ -368,6 +376,8 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
         return storage.get(key);
       },
       set: async (key, value) => {
+        writeAttempts.push({ key, value });
+        writeEntries.get(key)?.();
         const hold = heldWrites.get(key);
         if (hold) await hold;
         if (key === failedWriteKey) throw new Error("The storage write failed.");
@@ -375,6 +385,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
       },
       remove: async (key) => {
         if (key === options.hangRemoveKey) return new Promise<void>(() => {});
+        await heldRemoves.get(key);
         storage.delete(key);
       },
     },
@@ -394,6 +405,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     subscriptions,
     permission,
     integration: integration.inspection,
+    writeAttempts,
     reloadCount: () => reloads,
     reloadOffers: () => lastReloadOffers,
     failReloads(fail) { reloadsFail = fail; },
@@ -423,7 +435,11 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     failContextReads(fail) { contextReadsFail = fail; },
     failWrites(key) { failedWriteKey = key; },
     failReads(key) { failedReadKey = key; },
+    holdRemoves(key, until) { heldRemoves.set(key, until); },
     holdReads(key, until) { heldReads.set(key, until); },
-    holdWrites(key, until) { heldWrites.set(key, until); },
+    holdWrites(key, until, entered) {
+      heldWrites.set(key, until);
+      if (entered) writeEntries.set(key, entered);
+    },
   };
 }
