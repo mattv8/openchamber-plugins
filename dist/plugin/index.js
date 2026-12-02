@@ -11753,6 +11753,313 @@ function createPermissionBridge(permission, options = {}) {
   };
 }
 
+// plugins/antigravity/src/plugin/provider-connection.ts
+var METHOD_ID = "cli";
+var STORAGE_KEY = "providerConnected";
+var STATE_KEY = Symbol.for("openchamber.antigravity.provider-connection");
+var CONNECT_WARNING = LOG_PREFIX + "Could not connect the Antigravity provider in OpenCode.";
+var STATUS_WARNING = LOG_PREFIX + "Could not update the Antigravity provider status.";
+var STORAGE_WARNING = LOG_PREFIX + "Could not save the Antigravity provider connection.";
+var DEFAULT_DEADLINE_MS = 1e4;
+function isInstance(value) {
+  return typeof value === "object" && value !== null && "withdraw" in value && typeof value.withdraw === "function" && "recovered" in value && typeof value.recovered === "function";
+}
+function isSharedState(value) {
+  return typeof value === "object" && value !== null && "lock" in value && value.lock instanceof Promise && "connectionSeen" in value && typeof value.connectionSeen === "boolean" && "abandoned" in value && typeof value.abandoned === "boolean" && "instances" in value && value.instances instanceof Set && Array.from(value.instances).every(isInstance);
+}
+function sharedState() {
+  const current = Reflect.get(globalThis, STATE_KEY);
+  if (isSharedState(current))
+    return current;
+  const state = { lock: Promise.resolve(), connectionSeen: false, abandoned: false, instances: new Set };
+  Reflect.set(globalThis, STATE_KEY, state);
+  return state;
+}
+async function deadline(work, milliseconds) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve({ expired: true });
+    }, milliseconds);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([work.then((value) => ({ expired: false, value })), timeout]);
+  } finally {
+    if (timer)
+      clearTimeout(timer);
+  }
+}
+async function withLock(shared, work) {
+  const previous = shared.lock;
+  let unlock = () => {};
+  shared.lock = new Promise((resolve) => {
+    unlock = resolve;
+  });
+  await previous;
+  try {
+    return await work();
+  } finally {
+    unlock();
+  }
+}
+function connectionID(connection) {
+  return connection.type === "credential" ? `credential:${connection.id}` : `env:${connection.name}`;
+}
+function createProviderConnection(options) {
+  const integration = options.integration;
+  const shared = sharedState();
+  let enabled = integration !== undefined && typeof integration.transform === "function" && typeof integration.reload === "function" && typeof integration.connect?.external === "function" && typeof integration.connection?.active === "function" && typeof integration.connection?.status === "function";
+  let closed = false;
+  let registration;
+  let failure;
+  let pendingReload = Promise.resolve();
+  let pendingStatus = Promise.resolve();
+  let reported;
+  let flagKnown = false;
+  const warnings = new Set;
+  const warnOnce = (message) => {
+    if (warnings.has(message))
+      return;
+    warnings.add(message);
+    try {
+      options.warn(message);
+    } catch {}
+  };
+  const ready = () => enabled && !closed && options.isOwned();
+  const fail = () => {
+    if (failure)
+      return failure;
+    if (!enabled || closed || !integration)
+      return Promise.resolve();
+    enabled = false;
+    warnOnce(CONNECT_WARNING);
+    failure = (async () => {
+      try {
+        if (!closed)
+          await integration.reload();
+      } catch {
+        if (!closed)
+          await registration?.dispose().catch(() => {
+            return;
+          });
+      }
+    })();
+    return failure;
+  };
+  const saveFlag = async () => {
+    if (closed || flagKnown)
+      return;
+    try {
+      await options.storage.set(STORAGE_KEY, true);
+      flagKnown = true;
+    } catch {
+      warnOnce(STORAGE_WARNING);
+    }
+  };
+  const enqueueStatus = (work) => {
+    pendingStatus = pendingStatus.then(work).catch(() => {
+      warnOnce(STATUS_WARNING);
+    });
+    return pendingStatus;
+  };
+  const reportStatus = (message) => enqueueStatus(async () => {
+    if (!integration || !ready())
+      return;
+    const connection = await integration.connection.active(PROVIDER_ID);
+    if (!connection)
+      return;
+    shared.connectionSeen = true;
+    if (!flagKnown)
+      saveFlag();
+    if (!ready())
+      return;
+    const id = connectionID(connection);
+    if (reported?.connectionID === id && reported.message === message)
+      return;
+    await integration.connection.status({ integrationID: PROVIDER_ID, connection, status: { status: "needs_auth", message } });
+    if (!closed)
+      reported = { connectionID: id, message };
+  });
+  const clearStatus = () => enqueueStatus(async () => {
+    if (!integration || !ready())
+      return;
+    const active = await integration.connection.active(PROVIDER_ID);
+    if (!active || !ready() || !reported && active.status === undefined)
+      return;
+    await integration.connection.status({ integrationID: PROVIDER_ID, connection: active, status: undefined });
+    if (!closed)
+      reported = undefined;
+  });
+  const instance = {
+    withdraw: () => {
+      fail();
+    },
+    recovered: () => {
+      clearStatus();
+    }
+  };
+  const readConnection = async (valid) => {
+    if (!integration)
+      return { flag: false, active: undefined };
+    const flag = await options.storage.get(STORAGE_KEY) === true;
+    if (flag)
+      flagKnown = true;
+    if (!valid())
+      return { flag, active: undefined };
+    const active = await integration.connection.active(PROVIDER_ID);
+    if (active)
+      shared.connectionSeen = true;
+    return { flag, active };
+  };
+  const connect = async () => {
+    if (!integration || !ready())
+      return;
+    await integration.connect.external({ integrationID: PROVIDER_ID, methodID: METHOD_ID });
+    shared.connectionSeen = true;
+    saveFlag();
+  };
+  const abandon = () => {
+    shared.abandoned = true;
+    for (const item of shared.instances)
+      item.withdraw();
+  };
+  const attempt = async () => {
+    if (!integration || !ready())
+      return {};
+    if (shared.abandoned)
+      return { abandoned: true };
+    let valid = true;
+    const reads = await deadline(readConnection(() => valid && ready()), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (reads.expired) {
+      valid = false;
+      return { failed: true };
+    }
+    if (!ready())
+      return {};
+    const { flag, active } = reads.value;
+    if (active) {
+      if (!flag)
+        saveFlag();
+      return { active };
+    }
+    if (shared.connectionSeen || flag) {
+      if (shared.connectionSeen && !flag)
+        saveFlag();
+      return {};
+    }
+    const written = await deadline(connect(), options.connectDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (written.expired) {
+      shared.abandoned = true;
+      return { abandoned: true };
+    }
+    if (!ready())
+      return {};
+    const refreshed = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (refreshed.expired)
+      return { failed: true };
+    return refreshed.value ? { active: refreshed.value } : {};
+  };
+  return {
+    register: async () => {
+      if (!enabled || closed || !integration)
+        return;
+      if (shared.abandoned) {
+        await fail();
+        return;
+      }
+      shared.instances.add(instance);
+      let finishRegistration = () => {};
+      const registrationReady = new Promise((resolve) => {
+        finishRegistration = resolve;
+      });
+      try {
+        registration = await integration.transform((editor) => {
+          if (!ready())
+            return;
+          try {
+            editor.method.update({ integrationID: PROVIDER_ID, method: { id: METHOD_ID, type: "external", label: "Antigravity CLI sign-in" } });
+          } catch {
+            queueMicrotask(() => {
+              registrationReady.then(fail);
+            });
+            return;
+          }
+          try {
+            editor.update(PROVIDER_ID, (item) => {
+              item.name = PROVIDER_NAME;
+            });
+          } catch {}
+        });
+        return registration;
+      } catch {
+        await fail();
+        return;
+      } finally {
+        finishRegistration();
+      }
+    },
+    ownershipChanged: () => {
+      if (!enabled || closed || !integration)
+        return Promise.resolve();
+      pendingReload = pendingReload.then(async () => {
+        if (closed || !enabled)
+          return;
+        if (shared.abandoned) {
+          await fail();
+          return;
+        }
+        try {
+          await integration.reload();
+        } catch {
+          await fail();
+        }
+      });
+      return pendingReload;
+    },
+    signedIn: async () => {
+      if (!ready() || !integration)
+        return;
+      await pendingReload;
+      if (!ready())
+        return;
+      let outcome;
+      try {
+        outcome = await withLock(shared, attempt);
+      } catch {
+        outcome = { failed: true };
+      }
+      if (outcome.abandoned) {
+        abandon();
+        await fail();
+        return;
+      }
+      if (outcome.failed) {
+        await fail();
+        return;
+      }
+      if (ready() && outcome.active) {
+        for (const item of shared.instances)
+          item.recovered();
+        await pendingStatus;
+      }
+    },
+    signInNeeded: async (message) => {
+      if (!ready() || !integration)
+        return;
+      if (shared.abandoned) {
+        await fail();
+        return;
+      }
+      await reportStatus(message);
+    },
+    close: () => {
+      closed = true;
+      shared.instances.delete(instance);
+    }
+  };
+}
+
 // plugins/antigravity/src/plugin/side-requests.ts
 var TITLE_LIMIT = 60;
 var SUMMARY_MESSAGE_LIMIT = 40;
@@ -12158,8 +12465,10 @@ async function saveModels(ctx, models) {
   await ctx.storage.set(MODELS_KEY, models.map((model) => ({ slug: model.slug, name: model.name })));
   await ctx.provider.reload();
 }
-function createModelSink(ctx, state, warn) {
+function createModelSink(ctx, state, warn, connection) {
   return (models) => {
+    if (state.owned && models.length > 0)
+      connection.signedIn();
     if (!state.owned || sameModels(models, state.models))
       return;
     state.models = models;
@@ -12212,9 +12521,16 @@ function createWindowSink(ctx, state, warn) {
 function carriedTokens(state, inputs, sessionID) {
   return reportedContextTokens({ used: inputs.context.last(sessionID), output: 0, thought: 0, window: capWindow(state.offeredWindows.values(), undefined) });
 }
-function createModelRun(layer, state, inputs, saveWindow, modelID) {
+function reportAuthFailure(error, connection) {
+  if (error instanceof AgentFailure && error.reason === "auth-required")
+    connection.signInNeeded(error.message);
+}
+function createModelRun(layer, state, inputs, saveWindow, modelID, connection) {
   return async (request, observer, signal) => {
-    const turn = await layer.run(request, observer, signal);
+    const turn = await layer.run(request, observer, signal).catch((error) => {
+      reportAuthFailure(error, connection);
+      throw error;
+    });
     if (turn.contextWindow !== undefined)
       saveWindow(modelID, turn.contextWindow);
     if (turn.contextTokens !== undefined)
@@ -12252,14 +12568,14 @@ async function recordHandover(outbox, sessionID, messageIDs) {
     throw new DeliveryNotRecorded;
   }
 }
-function registerHooks(ctx, state, layer, inputs, saveWindow) {
+function registerHooks(ctx, state, layer, inputs, saveWindow, connection) {
   return [
     () => ctx.aisdk.hook("sdk", (input) => {
       if (!state.owned || input.package !== SDK_PACKAGE)
         return;
       input.sdk = {
         languageModel: (modelID) => createLanguageModel(modelID, {
-          run: createModelRun(layer, state, inputs, saveWindow, modelID),
+          run: createModelRun(layer, state, inputs, saveWindow, modelID, connection),
           carriedContextTokens: (sessionID) => carriedTokens(state, inputs, sessionID),
           directory: ctx.location.directory,
           groups: () => state.groups,
@@ -12343,12 +12659,16 @@ async function closeLayer(layer, warn) {
 async function disposeAll(registrations) {
   await Promise.all(registrations.map((registration) => quietly(() => registration.dispose())));
 }
-async function registerInOrder(steps) {
+async function registerInOrder(steps, beforeRollback) {
   const made = [];
   try {
-    for (const step of steps)
-      made.push(await step());
+    for (const step of steps) {
+      const registration = await step();
+      if (registration)
+        made.push(registration);
+    }
   } catch (error) {
+    beforeRollback();
     await disposeAll(made);
     throw error;
   }
@@ -12360,7 +12680,7 @@ async function listWhileOwned(layer, state) {
   const models = await layer.listModels();
   return state.owned ? models : [];
 }
-function createDiscovery(layer, state, runtime) {
+function createDiscovery(layer, state, runtime, connection) {
   let running;
   let stopped = false;
   return {
@@ -12368,7 +12688,10 @@ function createDiscovery(layer, state, runtime) {
       if (stopped || running !== undefined)
         return;
       running = startModelDiscovery({
-        listModels: () => listWhileOwned(layer, state),
+        listModels: () => listWhileOwned(layer, state).catch((error) => {
+          reportAuthFailure(error, connection);
+          throw error;
+        }),
         warn: runtime.warn,
         ...runtime.discoveryDelaysMs === undefined ? {} : { delaysMs: runtime.discoveryDelaysMs }
       });
@@ -12391,21 +12714,24 @@ async function setup(ctx, runtime) {
     return;
   }));
   const state = { models, groups: groupModels(models), windows, offeredWindows: new Map, owned: false };
+  const connection = createProviderConnection({ integration: ctx.integration, storage: ctx.storage, warn: runtime.warn, isOwned: () => state.owned });
   const binary = () => resolveBinary(runtime);
   const layer = createSessionLayer({
     directory: ctx.location.directory,
     connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission }),
     askPermission: createPermissionBridge(ctx.permission),
     store: createConversationStore(ctx.storage),
-    onModels: createModelSink(ctx, state, runtime.warn)
+    onModels: createModelSink(ctx, state, runtime.warn, connection)
   });
   const inputs = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker() };
-  const discovery = createDiscovery(layer, state, runtime);
+  const discovery = createDiscovery(layer, state, runtime, connection);
   const saveWindow = createWindowSink(ctx, state, runtime.warn);
   let registrations;
   try {
     registrations = await registerInOrder([
+      () => connection.register(),
       () => ctx.provider.transform((editor) => {
+        const wasOwned = state.owned;
         try {
           const hasBinary = binary() !== undefined;
           offerProvider(editor, state, hasBinary);
@@ -12416,15 +12742,23 @@ async function setup(ctx, runtime) {
           state.offeredWindows = new Map;
           runtime.warn(LOG_PREFIX + OFFER_FAILED_MESSAGE);
         }
+        if (wasOwned !== state.owned) {
+          connection.ownershipChanged().then(() => {
+            if (state.owned && state.groups.length > 0)
+              return connection.signedIn();
+          });
+        }
       }),
-      ...registerHooks(ctx, state, layer, inputs, saveWindow)
-    ]);
+      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection)
+    ], () => connection.close());
   } catch (error) {
+    connection.close();
     await closeLayer(layer, runtime.warn);
     throw error;
   }
   const stopWatching = watchDeletedSessions(ctx, layer, inputs);
   return once(async () => {
+    connection.close();
     discovery.stop();
     stopWatching();
     await disposeAll(registrations);
