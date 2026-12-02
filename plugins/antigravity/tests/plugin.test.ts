@@ -1,0 +1,768 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/acp/failure.js";
+import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
+import type { ModelInfo } from "../src/plugin/host.js";
+import { AGENT_HEADER, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
+import { createPlugin, type PluginRuntime } from "../src/plugin/setup.js";
+import { DeliveryNotRecorded, type AgentModel } from "../src/plugin/types.js";
+import { createFakeContext, type FakeContext, type SessionHookInput } from "./support/fake-context.js";
+
+type Cleanup = () => Promise<void> | void;
+type Seed = NonNullable<Parameters<typeof createFakeContext>[0]["seed"]>;
+type Messages = SessionHookInput<"title">["messages"];
+type StreamPart<T extends LanguageModelV3StreamPart["type"]> = Extract<LanguageModelV3StreamPart, { type: T }>;
+interface LogRecord { readonly method: string; readonly params: Record<string, unknown> }
+/** What the host hands to `doStream` for one request: the headers and the provider options that carry the input token. */
+interface Turn { readonly headers: Record<string, string>; readonly providerOptions: Record<string, Record<string, string>> }
+/** Flipped by a test to make the agent binary appear or disappear. */
+interface BinaryState { present: boolean }
+interface StartOptions {
+  readonly cache?: readonly AgentModel[];
+  readonly binary?: BinaryState;
+  readonly workspaceID?: string;
+  readonly foreignProvider?: boolean;
+  /** False leaves the provider transform unrun, as it is between setup and the host building its catalog. */
+  readonly catalog?: boolean;
+  /** Starts from this run's storage, as a restarted plugin would. */
+  readonly carry?: FakeContext;
+  /** `storage.remove` for this key never settles. */
+  readonly hangRemoveKey?: string;
+  /** `storage.get` for this key rejects. */
+  readonly failGetKey?: string;
+  /** The fixture's failure mode, passed as FAKE_AGY_MODE. */
+  readonly agentMode?: string;
+  readonly discoveryDelaysMs?: readonly number[];
+}
+interface Started { readonly fake: FakeContext; readonly logPath: string; readonly warnings: string[]; readonly cleanup: Cleanup | undefined }
+
+const FIXTURE = fileURLToPath(new URL("./fixtures/fake-agent.ts", import.meta.url));
+const SESSION_ID = "session-1";
+const OTHER_SESSION_ID = "session-2";
+const FORK_SESSION_ID = "session-fork";
+const CONVERSATION_KEY = `conversation:${SESSION_ID}`;
+const OUTBOX_KEY = `outbox:${SESSION_ID}`;
+const MODEL_KEY = "models";
+const WAIT_TIMEOUT_MS = 5000;
+const POLL_INTERVAL_MS = 5;
+const IDLE_WAIT_MS = 100;
+const NEON_HIGH: AgentModel = { slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" };
+const NEON_LOW: AgentModel = { slug: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" };
+const CARBON: AgentModel = { slug: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" };
+const CACHE: readonly AgentModel[] = [NEON_HIGH, NEON_LOW, CARBON];
+const CACHE_STORED = CACHE.map((model) => ({ slug: model.slug, name: model.name }));
+const NEON_GROUP: ModelGroup = { id: "gemini-4-neon", name: "Gemini 4 Neon", variants: [] };
+const NEON_MODEL: ModelInfo = toModelInfo(NEON_GROUP);
+const MODEL_REF = { id: "gemini-4-neon", providerID: PROVIDER_ID };
+
+let dir: string;
+let cleanups: Cleanup[];
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "antigravity-plugin-"));
+  cleanups = [];
+});
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0)) await cleanup();
+  await rm(dir, { recursive: true, force: true });
+});
+
+function runtimeFor(options: StartOptions, logPath: string, statePath: string, warnings: string[]): PluginRuntime {
+  const binary = options.binary ?? { present: true };
+  return {
+    // Only these variables reach the plugin, so a real `agy` on this machine cannot be selected.
+    env: {
+      PATH: process.env.PATH,
+      OPENCODE_ANTIGRAVITY_PATH: FIXTURE,
+      FAKE_AGY_LOG: logPath,
+      FAKE_AGY_STATE: statePath,
+      ...(options.agentMode === undefined ? {} : { FAKE_AGY_MODE: options.agentMode }),
+    },
+    platform: process.platform,
+    homedir: dir,
+    isFile: (path) => binary.present && path === FIXTURE,
+    warn: (message) => { warnings.push(message); },
+    discoveryDelaysMs: options.discoveryDelaysMs ?? [0],
+  };
+}
+
+function seedFor(options: StartOptions): Seed {
+  const cached = (options.cache ?? []).length === 0 ? {} : { [MODEL_KEY]: CACHE_STORED };
+  const carried = options.carry === undefined ? {} : Object.fromEntries(options.carry.storage);
+  return { ...cached, ...carried };
+}
+
+async function start(options: StartOptions = {}): Promise<Started> {
+  const logPath = join(dir, "agent.log");
+  const statePath = join(dir, "sessions.json");
+  const warnings: string[] = [];
+  const fake = createFakeContext({
+    directory: dir,
+    ...(options.workspaceID === undefined ? {} : { workspaceID: options.workspaceID }),
+    ...(options.hangRemoveKey === undefined ? {} : { hangRemoveKey: options.hangRemoveKey }),
+    ...(options.failGetKey === undefined ? {} : { failGetKey: options.failGetKey }),
+    seed: seedFor(options),
+  });
+  const result = await createPlugin(runtimeFor(options, logPath, statePath, warnings)).setup(fake.context);
+  const cleanup = typeof result === "function" ? result : undefined;
+  if (cleanup) {
+    cleanups.push(cleanup);
+    // The host builds its provider catalog after setup returned.
+    if (options.catalog !== false) fake.runTransform(options.foreignProvider ?? false);
+  }
+  return { fake, logPath, warnings, cleanup };
+}
+
+async function pause(): Promise<void> {
+  await new Promise((resolve) => { setTimeout(resolve, POLL_INTERVAL_MS); });
+}
+
+async function idle(): Promise<void> {
+  await new Promise((resolve) => { setTimeout(resolve, IDLE_WAIT_MS); });
+}
+
+async function waitFor(condition: () => boolean, description: string): Promise<void> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${description}`);
+    await pause();
+  }
+}
+
+async function readRecords(logPath: string): Promise<LogRecord[]> {
+  // The log is missing when no agent process was started.
+  const text = await readFile(logPath, "utf8").catch(() => "");
+  return text.split("\n").filter(Boolean).map((line) => {
+    const record: LogRecord = JSON.parse(line);
+    return record;
+  });
+}
+
+async function waitForLog(logPath: string, description: string, ready: (records: readonly LogRecord[]) => boolean): Promise<LogRecord[]> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS;
+  for (;;) {
+    const records = await readRecords(logPath);
+    if (ready(records)) return records;
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${description}`);
+    await pause();
+  }
+}
+
+function promptRecords(records: readonly LogRecord[]): LogRecord[] {
+  return records.filter((record) => record.method === "session/prompt");
+}
+
+function promptRecord(records: readonly LogRecord[]): LogRecord | undefined {
+  return promptRecords(records)[0];
+}
+
+async function promptCount(logPath: string): Promise<number> {
+  return promptRecords(await readRecords(logPath)).length;
+}
+
+function startupPid(records: readonly LogRecord[]): number {
+  const pid = records.find((record) => record.method === "startup")?.params.pid;
+  if (typeof pid !== "number") throw new Error("The fake agent did not log its pid");
+  return pid;
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function partsOfType<T extends LanguageModelV3StreamPart["type"]>(parts: readonly LanguageModelV3StreamPart[], type: T): StreamPart<T>[] {
+  return parts.filter((part): part is StreamPart<T> => part.type === type);
+}
+
+async function readStream(stream: ReadableStream<LanguageModelV3StreamPart>): Promise<LanguageModelV3StreamPart[]> {
+  const reader = stream.getReader();
+  const parts: LanguageModelV3StreamPart[] = [];
+  for (;;) {
+    const result = await reader.read();
+    if (result.done) return parts;
+    parts.push(result.value);
+  }
+}
+
+function userPrompt(text: string): LanguageModelV3CallOptions["prompt"] {
+  return [{ role: "user", content: [{ type: "text", text }] }];
+}
+
+function request(messages: Messages, sessionID: string = SESSION_ID) {
+  return { sessionID, model: MODEL_REF, system: [], messages, options: {} };
+}
+
+function requestMessage(id: string, role: "user" | "assistant", text: string): Messages[number] {
+  return { id, role, content: [{ type: "text", text }] };
+}
+
+// The stored records and the request messages of one submitted turn; the earlier pair was never submitted.
+function submittedTurn(text: string): { records: unknown[]; messages: Messages } {
+  return {
+    records: [
+      { id: "msg-earlier", type: "user", text: "EARLIER USER" },
+      { id: "msg-reply", type: "assistant", text: "EARLIER ASSISTANT" },
+      { id: "msg-user", type: "user", text },
+    ],
+    messages: [
+      requestMessage("msg-earlier", "user", "EARLIER USER"),
+      requestMessage("msg-reply", "assistant", "EARLIER ASSISTANT"),
+      requestMessage("msg-user", "user", text),
+    ],
+  };
+}
+
+function inputOptions(token: string): Turn["providerOptions"] {
+  return { [PROVIDER_ID]: { [INPUT_OPTION]: token } };
+}
+
+// The host fires `prompt` when the user submits a message, before any request.
+async function submitPrompt(fake: FakeContext, messageID: string, sessionID: string = SESSION_ID): Promise<void> {
+  await fake.fireSession("prompt", { sessionID, messageID });
+}
+
+// The host's context hook for one request: it offers the input and writes its token into the request's options.
+async function offer(fake: FakeContext, records: readonly unknown[], messages: Messages, sessionID: string = SESSION_ID): Promise<string> {
+  fake.setStoredRecords(sessionID, records);
+  const input = await fake.fireSession("context", { ...request(messages, sessionID), agent: "build", tools: {} });
+  const token = input.options[INPUT_OPTION];
+  if (typeof token !== "string") throw new Error("The context hook did not offer an input token");
+  return token;
+}
+
+async function openModel(fake: FakeContext) {
+  fake.runTransform();
+  const input = await fake.fireAiSdk({ model: NEON_MODEL, package: SDK_PACKAGE, options: {} });
+  const model = input.sdk?.languageModel(NEON_GROUP.id);
+  if (!model) throw new Error("The sdk hook did not provide a language model");
+  return model;
+}
+
+async function primaryHeaders(fake: FakeContext, sessionID: string = SESSION_ID): Promise<Record<string, string>> {
+  const input = await fake.fireSession("model.request", {
+    sessionID, agent: "build", model: MODEL_REF, kind: "primary", headers: { [SESSION_HEADER]: sessionID },
+  });
+  return input.headers;
+}
+
+async function turnFor(fake: FakeContext, token: string, sessionID: string = SESSION_ID): Promise<Turn> {
+  return { headers: await primaryHeaders(fake, sessionID), providerOptions: inputOptions(token) };
+}
+
+async function offerTurn(fake: FakeContext, records: readonly unknown[], messages: Messages, sessionID: string = SESSION_ID): Promise<Turn> {
+  return turnFor(fake, await offer(fake, records, messages, sessionID), sessionID);
+}
+
+// The user submitted "text" as message `msg-user`, and the request offers it.
+async function submit(fake: FakeContext, text: string): Promise<Turn> {
+  await submitPrompt(fake, "msg-user");
+  const turn = submittedTurn(text);
+  return offerTurn(fake, turn.records, turn.messages);
+}
+
+// The request that shows the same user message again, followed by a synthetic one and no assistant between.
+async function replayTurn(fake: FakeContext): Promise<Turn> {
+  return offerTurn(fake, [
+    { id: "msg-user", type: "user", text: "hello" },
+    { id: "msg-sub", type: "synthetic", text: "LEAK-SUBAGENT" },
+  ], [requestMessage("msg-user", "user", "hello"), requestMessage("msg-sub", "user", "LEAK-SUBAGENT")]);
+}
+
+async function runTurn(model: Awaited<ReturnType<typeof openModel>>, turn: Turn, prompt: LanguageModelV3CallOptions["prompt"], extra: Partial<LanguageModelV3CallOptions> = {}): Promise<LanguageModelV3StreamPart[]> {
+  const { stream } = await model.doStream({ prompt, headers: turn.headers, providerOptions: turn.providerOptions, ...extra });
+  return readStream(stream);
+}
+
+function textOf(parts: readonly LanguageModelV3StreamPart[]): string {
+  return partsOfType(parts, "text-delta").map((part) => part.delta).join("");
+}
+
+function noticeOnly(parts: readonly LanguageModelV3StreamPart[]): void {
+  expect(textOf(parts)).toBe(NO_INPUT_NOTICE);
+  expect(partsOfType(parts, "finish")[0]?.finishReason.unified).toBe("stop");
+}
+
+test("offers no provider and sets no title without a binary or cached models", async () => {
+  const { fake } = await start({ binary: { present: false } });
+  expect(fake.runTransform()).toEqual([]);
+  const input = await fake.fireSession("title", request([requestMessage("m", "user", "Fix the parser")]));
+  expect(input.result).toBeUndefined();
+});
+
+test("offers cached models grouped into one model with effort variants", async () => {
+  const { fake } = await start({ binary: { present: false }, cache: CACHE });
+  const [added] = fake.runTransform();
+  expect(added?.info).toEqual({ id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE });
+  expect(added?.models.map((model) => model.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator"]);
+  expect(added?.models[0]?.name).toBe("Gemini 4 Neon");
+  expect(added?.models[0]?.variants.map((variant) => variant.id)).toEqual(["low", "high"]);
+  expect(added?.models[1]?.variants).toEqual([]);
+});
+
+test("leaves another plugin's antigravity provider and its hooks untouched", async () => {
+  const { fake } = await start({ cache: CACHE });
+  expect(fake.runTransform(true)).toEqual([]);
+  const sdk = await fake.fireAiSdk({ model: NEON_MODEL, package: SDK_PACKAGE, options: {} });
+  expect(sdk.sdk).toBeUndefined();
+  const headers = await fake.fireSession("model.request", { sessionID: SESSION_ID, agent: "build", model: MODEL_REF, kind: "primary", headers: {} });
+  expect(headers.headers).toEqual({});
+  const title = await fake.fireSession("title", request([requestMessage("m", "user", "Fix the parser")]));
+  expect(title.result).toBeUndefined();
+  const compaction = await fake.fireSession("compaction", { ...request([requestMessage("m", "user", "Fix the parser")]), agent: "build", tools: {} });
+  expect(compaction.result).toBeUndefined();
+  const retry = await fake.fireSession("retry", { sessionID: SESSION_ID, agent: "build", model: MODEL_REF, error: new Error("boom"), attempt: 1, decision: { retry: true, delay: 1000 } });
+  expect(retry.decision).toEqual({ retry: true, delay: 1000 });
+});
+
+test("a remote workspace registers no hooks, provider or event subscription", async () => {
+  const { fake, cleanup } = await start({ cache: CACHE, workspaceID: "remote-workspace" });
+  expect(cleanup).toBeUndefined();
+  expect(fake.registrations).toEqual([]);
+  expect(fake.subscriptions).toEqual([]);
+});
+
+test("discovers models from the agent, caches them, and offers the grouped list", async () => {
+  const { fake, logPath, warnings } = await start();
+  fake.runTransform();
+  await waitFor(() => fake.reloadCount() === 1, "the discovered model list");
+  const added = fake.runTransform();
+  expect(added[0]?.models.map((model) => model.id)).toEqual(["gemini-4-neon", "claude-sonnet-5-5", "gemini-pro-orchestrator"]);
+  expect(added[0]?.models[0]?.variants.map((variant) => variant.id)).toEqual(["low", "high"]);
+  expect(fake.storage.get(MODEL_KEY)).toEqual([
+    { slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { slug: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+    { slug: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+    { slug: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+  ]);
+  expect(fake.reloadCount()).toBe(1);
+  const methods = (await waitForLog(logPath, "the discovery session to close", (records) => records.some((record) => record.method === "session/close")))
+    .map((record) => record.method);
+  expect(methods).toContain("session/new");
+  expect(methods).not.toContain("session/prompt");
+  expect(warnings).toEqual([]);
+});
+
+test("discovery waits for the host to build its catalog", async () => {
+  const { fake, logPath } = await start({ catalog: false });
+  await idle();
+  expect(await readRecords(logPath)).toEqual([]);
+  fake.runTransform();
+  await waitFor(() => fake.reloadCount() === 1, "the discovered model list");
+});
+
+test("discovery starts no agent when another plugin takes the provider before its attempt", async () => {
+  const { fake, logPath } = await start({ catalog: false });
+  fake.runTransform();
+  fake.runTransform(true);
+  await idle();
+  expect(await readRecords(logPath)).toEqual([]);
+  expect(fake.reloadCount()).toBe(0);
+  expect(fake.storage.has(MODEL_KEY)).toBe(false);
+});
+
+test("a foreign antigravity provider starts no agent and stores nothing", async () => {
+  const { fake, logPath } = await start({ foreignProvider: true });
+  await idle();
+  expect(await readRecords(logPath)).toEqual([]);
+  expect(fake.storage.size).toBe(0);
+  expect(fake.reloadCount()).toBe(0);
+});
+
+test("discovery keeps trying after an attempt that found the plugin unowned, once ownership returns", async () => {
+  const { fake, logPath } = await start({ catalog: false, discoveryDelaysMs: [0, 300] });
+  fake.runTransform();
+  fake.runTransform(true);
+  await idle();
+  expect(await readRecords(logPath)).toEqual([]);
+  expect(fake.reloadCount()).toBe(0);
+  fake.runTransform();
+  await waitFor(() => fake.reloadCount() === 1, "the discovered model list after ownership returned");
+});
+
+test("a model list from a turn is stored while the plugin owns the provider", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await runTurn(model, await submit(fake, "hello"), userPrompt("hello"));
+  expect(fake.reloadCount()).toBe(1);
+  expect(fake.storage.get(MODEL_KEY)).not.toEqual(CACHE_STORED);
+});
+
+test("a model list that arrives after another plugin took the provider is not stored", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  fake.runTransform(true);
+  await runTurn(model, turn, userPrompt("hello"));
+  expect(fake.reloadCount()).toBe(0);
+  expect(fake.storage.get(MODEL_KEY)).toEqual(CACHE_STORED);
+});
+
+test("a submitted prompt is sent, and only it: the earlier messages of the request stay with the host", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  const prompt: LanguageModelV3CallOptions["prompt"] = [
+    { role: "system", content: "SYSTEM SECRET" },
+    { role: "user", content: [{ type: "text", text: "EARLIER USER" }] },
+    { role: "assistant", content: [{ type: "text", text: "EARLIER ASSISTANT" }] },
+    { role: "user", content: [{ type: "text", text: "LEAK-REQUEST" }] },
+  ];
+  const tools = [{ type: "function" as const, name: "read_file", inputSchema: { type: "object" as const, properties: {} } }];
+  const parts = await runTurn(model, turn, prompt, { tools });
+  expect(partsOfType(parts, "finish")[0]?.usage.inputTokens.total).toBe(1234);
+  expect(textOf(parts)).toContain("echo: hello");
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params);
+  expect(sent).toContain("hello");
+  for (const forbidden of ["SYSTEM SECRET", "EARLIER USER", "EARLIER ASSISTANT", "LEAK-REQUEST", "read_file"]) expect(sent).not.toContain(forbidden);
+});
+
+test("a request message without an id is skipped and the user message next to it is sent", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-user");
+  const messages: Messages = [{ role: "user", content: [{ type: "text", text: "SYSTEM UPDATE" }] }, requestMessage("msg-user", "user", "hello")];
+  const token = await offer(fake, [{ id: "msg-user", type: "user", text: "hello" }], messages);
+  await runTurn(model, await turnFor(fake, token), userPrompt("hello"));
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params);
+  expect(sent).toContain("hello");
+  expect(sent).not.toContain("SYSTEM UPDATE");
+});
+
+test("a request whose only new message is synthetic sends nothing and says so", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const records = [
+    { id: "msg-earlier", type: "user", text: "EARLIER USER" },
+    { id: "msg-reply", type: "assistant", text: "EARLIER ASSISTANT" },
+    { id: "msg-sub", type: "synthetic", text: "LEAK-SUBAGENT" },
+  ];
+  const messages: Messages = [
+    requestMessage("msg-earlier", "user", "EARLIER USER"),
+    requestMessage("msg-reply", "assistant", "EARLIER ASSISTANT"),
+    requestMessage("msg-sub", "user", "LEAK-SUBAGENT"),
+  ];
+  noticeOnly(await runTurn(model, await offerTurn(fake, records, messages), userPrompt("summarize")));
+  expect(await readRecords(logPath)).toEqual([]);
+  expect(fake.storage.has(CONVERSATION_KEY)).toBe(false);
+});
+
+test("a failed session read sends nothing and says so", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-user");
+  fake.failContextReads(true);
+  const turn = submittedTurn("hello");
+  noticeOnly(await runTurn(model, await offerTurn(fake, turn.records, turn.messages), userPrompt("hello")));
+  expect(await readRecords(logPath)).toEqual([]);
+});
+
+test("a request without the input token sends nothing and says so", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submit(fake, "hello");
+  const headers = { [KIND_HEADER]: "primary", [SESSION_HEADER]: SESSION_ID, [AGENT_HEADER]: "build" };
+  noticeOnly(await runTurn(model, { headers, providerOptions: {} }, userPrompt("hello")));
+  expect(await readRecords(logPath)).toEqual([]);
+  expect(fake.storage.has(CONVERSATION_KEY)).toBe(false);
+});
+
+test("a token offered for one session is not honored in another session's request", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  const other: Turn = {
+    headers: { [KIND_HEADER]: "primary", [SESSION_HEADER]: OTHER_SESSION_ID, [AGENT_HEADER]: "build" },
+    providerOptions: turn.providerOptions,
+  };
+  noticeOnly(await runTurn(model, other, userPrompt("hello")));
+  expect(await promptCount(logPath)).toBe(0);
+});
+
+test("a token is honored once: the same token again sends nothing", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  expect(textOf(await runTurn(model, turn, userPrompt("hello")))).toContain("echo: hello");
+  noticeOnly(await runTurn(model, turn, userPrompt("hello")));
+  expect(await promptCount(logPath)).toBe(1);
+});
+
+test("a sent prompt is not sent again, also after a restart over the same storage", async () => {
+  const first = await start({ cache: CACHE });
+  const model = await openModel(first.fake);
+  expect(textOf(await runTurn(model, await submit(first.fake, "hello"), userPrompt("hello")))).toContain("echo: hello");
+  expect(first.fake.storage.get(OUTBOX_KEY)).toEqual([]);
+  noticeOnly(await runTurn(model, await replayTurn(first.fake), userPrompt("summarize")));
+  expect(await promptCount(first.logPath)).toBe(1);
+
+  await first.cleanup?.();
+  const second = await start({ cache: CACHE, carry: first.fake });
+  const restarted = await openModel(second.fake);
+  noticeOnly(await runTurn(restarted, await replayTurn(second.fake), userPrompt("summarize")));
+  expect(await promptCount(second.logPath)).toBe(1);
+});
+
+test("a revert that brings back a sent prompt sends only the new prompt", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const records = [
+    { id: "msg-a", type: "user", text: "A-TEXT" },
+    { id: "msg-b", type: "user", text: "B-TEXT" },
+  ];
+  await submitPrompt(fake, "msg-a");
+  await submitPrompt(fake, "msg-b");
+  const both = await offerTurn(fake, records, [requestMessage("msg-a", "user", "A-TEXT"), requestMessage("msg-b", "user", "B-TEXT")]);
+  await runTurn(model, both, userPrompt("both"));
+  expect(JSON.stringify(promptRecords(await readRecords(logPath)))).toContain("A-TEXT");
+
+  await submitPrompt(fake, "msg-c");
+  const reverted = await offerTurn(fake, [...records, { id: "msg-c", type: "user", text: "C-TEXT" }], [
+    requestMessage("msg-a", "user", "A-TEXT"),
+    requestMessage("msg-c", "user", "C-TEXT"),
+  ]);
+  await runTurn(model, reverted, userPrompt("c"));
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  const last = JSON.stringify(prompts[1]?.params);
+  expect(last).toContain("C-TEXT");
+  expect(last).not.toContain("A-TEXT");
+});
+
+test("a session that never submitted a prompt sends nothing, even with a stored user record in its slice", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await offerTurn(fake, [{ id: "msg-copy", type: "user", text: "FORKED-COPY" }], [requestMessage("msg-copy", "user", "FORKED-COPY")], FORK_SESSION_ID);
+  noticeOnly(await runTurn(model, turn, userPrompt("FORKED-COPY")));
+  expect(await readRecords(logPath)).toEqual([]);
+});
+
+test("input from a turn that failed before the agent was prompted is sent with the next message", async () => {
+  const binary: BinaryState = { present: false };
+  const { fake, logPath } = await start({ cache: CACHE, binary });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-1");
+  const firstTurn = await offerTurn(fake, [{ id: "msg-1", type: "user", text: "first" }], [requestMessage("msg-1", "user", "first")]);
+  await expect(runTurn(model, firstTurn, userPrompt("first"))).rejects.toThrow(NOT_FOUND_HINT);
+  expect(await promptCount(logPath)).toBe(0);
+
+  binary.present = true;
+  await submitPrompt(fake, "msg-2");
+  const both = [{ id: "msg-1", type: "user", text: "first" }, { id: "msg-2", type: "user", text: "second" }];
+  const secondTurn = await offerTurn(fake, both, [requestMessage("msg-1", "user", "first"), requestMessage("msg-2", "user", "second")]);
+  await runTurn(model, secondTurn, userPrompt("second"));
+  const records = await readRecords(logPath);
+  expect(promptRecords(records)).toHaveLength(1);
+  const sent = JSON.stringify(promptRecord(records)?.params);
+  expect(sent.indexOf("first")).toBeGreaterThan(-1);
+  expect(sent.indexOf("second")).toBeGreaterThan(sent.indexOf("first"));
+});
+
+test("a turn that fails before the send boundary leaves its message pending", async () => {
+  const { fake } = await start({ cache: CACHE, agentMode: "exit-init" });
+  const model = await openModel(fake);
+  await expect(runTurn(model, await submit(fake, "hello"), userPrompt("hello"))).rejects.toThrow(EXITED_HINT);
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-user"]);
+});
+
+test("a message whose delivery cannot be recorded is not sent, and the next request sends it", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  const messages = submittedTurn("hello").messages;
+  const records = submittedTurn("hello").records;
+  fake.failWrites(OUTBOX_KEY);
+  await expect(runTurn(model, turn, userPrompt("hello"))).rejects.toBeInstanceOf(DeliveryNotRecorded);
+  expect(await promptCount(logPath)).toBe(0);
+
+  fake.failWrites(undefined);
+  const retry = await offerTurn(fake, records, messages);
+  expect(textOf(await runTurn(model, retry, userPrompt("hello")))).toContain("echo: hello");
+  expect(await promptCount(logPath)).toBe(1);
+});
+
+test("an overlapping request that is cancelled leaves its message pending, and a later request sends it", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const records = [{ id: "msg-a", type: "user", text: "A-TEXT" }, { id: "msg-b", type: "user", text: "B-TEXT" }];
+  await submitPrompt(fake, "msg-a");
+  const turnA = await offerTurn(fake, records, [requestMessage("msg-a", "user", "A-TEXT")]);
+  await submitPrompt(fake, "msg-b");
+  const turnB = await offerTurn(fake, records, [requestMessage("msg-b", "user", "B-TEXT")]);
+
+  let release = (): void => undefined;
+  fake.holdWrites(OUTBOX_KEY, new Promise<void>((resolve) => { release = resolve; }));
+  const runA = runTurn(model, turnA, userPrompt("A-TEXT"));
+  // B's input is taken when its stream is opened; it then waits behind A in the session queue and is cancelled there.
+  const controller = new AbortController();
+  const bStream = (await model.doStream({ prompt: userPrompt("B-TEXT"), headers: turnB.headers, providerOptions: turnB.providerOptions, abortSignal: controller.signal })).stream;
+  const runB = readStream(bStream).catch(() => undefined);
+  controller.abort();
+  release();
+  expect(textOf(await runA)).toContain("echo: A-TEXT");
+  await runB;
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-b"]);
+
+  const turnBAgain = await offerTurn(fake, records, [requestMessage("msg-b", "user", "B-TEXT")]);
+  expect(textOf(await runTurn(model, turnBAgain, userPrompt("B-TEXT")))).toContain("echo: B-TEXT");
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  expect(JSON.stringify(prompts[0]?.params)).not.toContain("B-TEXT");
+  expect(JSON.stringify(prompts[1]?.params)).toContain("B-TEXT");
+});
+
+test("an outbox that cannot be read sends nothing and says so", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, failGetKey: OUTBOX_KEY });
+  const model = await openModel(fake);
+  const turn = await submit(fake, "hello");
+  noticeOnly(await runTurn(model, turn, userPrompt("hello")));
+  expect(await promptCount(logPath)).toBe(0);
+});
+
+test("a submitted prompt the host rejected has no stored record and is never sent", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-rejected");
+  await submitPrompt(fake, "msg-ok");
+  const token = await offer(fake, [{ id: "msg-ok", type: "user", text: "OK-TEXT" }], [requestMessage("msg-ok", "user", "OK-TEXT")]);
+  expect(textOf(await runTurn(model, await turnFor(fake, token), userPrompt("OK-TEXT")))).toContain("echo: OK-TEXT");
+  expect(JSON.stringify(promptRecord(await readRecords(logPath))?.params)).not.toContain("rejected");
+});
+
+test("a tool turn reports one provider-executed tool call and its result", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const parts = await runTurn(model, await submit(fake, "[tool] open the file"), userPrompt("[tool] open the file"));
+  const calls = partsOfType(parts, "tool-call");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ toolName: "read_file", providerExecuted: true });
+  const results = partsOfType(parts, "tool-result");
+  expect(results).toHaveLength(1);
+  expect(typeof results[0]?.result).toBe("string");
+});
+
+test("title and compaction are answered locally and side requests never reach the agent", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const title = await fake.fireSession("title", request([requestMessage("m", "user", "Fix the parser\nwith details")]));
+  expect(title.result).toBe("Fix the parser");
+  const compaction = await fake.fireSession("compaction", { ...request([requestMessage("m", "user", "Fix the parser")]), agent: "build", tools: {} });
+  expect(compaction.result?.summary).toContain("User: Fix the parser");
+  const headers = { [KIND_HEADER]: "title", [SESSION_HEADER]: SESSION_ID };
+  await expect(model.doStream({ prompt: userPrompt("summarize"), headers })).rejects.toThrow(REFUSAL_MESSAGE);
+  expect(promptRecord(await readRecords(logPath))).toBeUndefined();
+});
+
+test("the title is the first submitted prompt, falling back to OpenCode's wrapper", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const wrapper: Messages = [{ role: "user", content: [{ type: "text", text: "Here is the first message of the conversation:\n\n<message>\nWrapper text\n</message>\n\nReply with only the title." }] }];
+  fake.setStoredRecords(SESSION_ID, [{ id: "msg-first", type: "user", text: "Fix the login bug" }]);
+  const title = await fake.fireSession("title", request(wrapper));
+  expect(title.result).toBe("Fix the login bug");
+  fake.failContextReads(true);
+  const fallback = await fake.fireSession("title", request(wrapper));
+  expect(fallback.result).toBe("Wrapper text");
+});
+
+test("deleting a session closes its agent conversation and forgets it", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await runTurn(model, await submit(fake, "hello"), userPrompt("hello"));
+  expect(fake.storage.has(CONVERSATION_KEY)).toBe(true);
+  fake.emitEvent({ type: "session.deleted", data: { sessionID: SESSION_ID } });
+  await waitFor(() => !fake.storage.has(CONVERSATION_KEY), "the conversation to be forgotten");
+  const records = await readRecords(logPath);
+  const prompt = promptRecord(records);
+  const closes = records.filter((record) => record.method === "session/close");
+  expect(closes.map((record) => record.params.sessionId)).toEqual([prompt?.params.sessionId]);
+});
+
+test("cleanup disposes every registration once and is safe to call twice", async () => {
+  const { fake, cleanup } = await start({ cache: CACHE });
+  expect(fake.registrations).toHaveLength(9);
+  await cleanup?.();
+  expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
+  await cleanup?.();
+  expect(fake.disposed).toHaveLength(9);
+});
+
+test("a registration that fails during setup disposes the earlier ones and rejects setup", async () => {
+  const fake = createFakeContext({ directory: dir, rejectRegistration: "session:retry" });
+  const plugin = createPlugin(runtimeFor({}, join(dir, "agent.log"), join(dir, "sessions.json"), []));
+  await expect(plugin.setup(fake.context)).rejects.toThrow("The session:retry registration failed");
+  expect(fake.registrations).toHaveLength(8);
+  expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
+});
+
+test.skipIf(process.platform === "win32")("cleanup stops the agent process started by discovery", async () => {
+  const { fake, logPath, cleanup } = await start();
+  fake.runTransform();
+  await waitFor(() => fake.reloadCount() === 1, "the discovered model list");
+  const pid = startupPid(await readRecords(logPath));
+  expect(isAlive(pid)).toBe(true);
+  await cleanup?.();
+  await waitFor(() => !isAlive(pid), "the agent process to exit");
+});
+
+test.skipIf(process.platform === "win32")("cleanup closes the agent even when a deleted session's removal never settles", async () => {
+  const { fake, logPath, cleanup } = await start({ cache: CACHE, hangRemoveKey: CONVERSATION_KEY });
+  const model = await openModel(fake);
+  await runTurn(model, await submit(fake, "hello"), userPrompt("hello"));
+  const pid = startupPid(await readRecords(logPath));
+  fake.emitEvent({ type: "session.deleted", data: { sessionID: SESSION_ID } });
+  await idle();
+  await cleanup?.();
+  await waitFor(() => !isAlive(pid), "the agent process to exit");
+});
+
+const OTHER_MODEL = { id: "other-model", providerID: "other" };
+
+// A request that another provider serves, as the host reports it to unscoped `model.request` hooks.
+async function servedElsewhere(fake: FakeContext, kind: "primary" | "title", sessionID: string = SESSION_ID): Promise<void> {
+  await fake.fireSession("model.request", { sessionID, agent: "build", model: OTHER_MODEL, kind, headers: {} });
+}
+
+const TWO_RECORDS = [{ id: "msg-a", type: "user", text: "A-TEXT" }, { id: "msg-b", type: "user", text: "B-TEXT" }];
+const TWO_MESSAGES: Messages = [requestMessage("msg-a", "user", "A-TEXT"), requestMessage("msg-b", "user", "B-TEXT")];
+
+test("a prompt answered by another provider is not sent after the switch to Antigravity", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-a");
+  await servedElsewhere(fake, "primary");
+  await submitPrompt(fake, "msg-b");
+  await runTurn(model, await offerTurn(fake, TWO_RECORDS, TWO_MESSAGES), userPrompt("b"));
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params);
+  expect(sent).toContain("B-TEXT");
+  expect(sent).not.toContain("A-TEXT");
+});
+
+test("a title request of another provider keeps the notes", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-a");
+  await servedElsewhere(fake, "title");
+  await submitPrompt(fake, "msg-b");
+  await runTurn(model, await offerTurn(fake, TWO_RECORDS, TWO_MESSAGES), userPrompt("both"));
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params);
+  expect(sent).toContain("A-TEXT");
+  expect(sent).toContain("B-TEXT");
+});
+
+test("this provider's own primary request keeps the notes", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-a");
+  await primaryHeaders(fake);
+  await runTurn(model, await offerTurn(fake, TWO_RECORDS, [requestMessage("msg-a", "user", "A-TEXT")]), userPrompt("a"));
+  expect(JSON.stringify(promptRecord(await readRecords(logPath))?.params)).toContain("A-TEXT");
+});

@@ -1,0 +1,820 @@
+import { expect, test } from "bun:test";
+import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import type { AgentConnection, AgentSession, AgentUpdate, ConversationState, PermissionCheck, PermissionOutcome, TurnRequest, TurnResult } from "../../src/plugin/types.js";
+import { AgentFailure } from "../../src/plugin/types.js";
+import { createSessionLayer } from "../../src/plugin/acp/session.js";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+const result: TurnResult = { stopReason: "end_turn", usage: undefined, contextTokens: undefined };
+const models = [{ slug: "model", name: "Model" }];
+const request = (sessionID: string, slug = "model"): TurnRequest => ({ sessionID, agent: "build", slug, prompt: [{ kind: "text", text: sessionID }] });
+const permission = (sessionId: string): RequestPermissionRequest => ({
+  sessionId, toolCall: { toolCallId: "tool", kind: "edit", title: "edit" },
+  options: [{ kind: "allow_once", optionId: "allow", name: "Allow" }, { kind: "reject_once", optionId: "reject", name: "Reject" }],
+});
+
+class FakeConnection implements AgentConnection {
+  readonly exit = deferred<void>();
+  readonly closed = this.exit.promise;
+  readonly calls: string[] = [];
+  readonly prompts: Array<{ input: Parameters<AgentConnection["prompt"]>[0]; response: ReturnType<typeof deferred<TurnResult>> }> = [];
+  resumeFails = false;
+  nextId = 0;
+  async newSession(): Promise<AgentSession> {
+    const sessionId = `acp-${++this.nextId}`;
+    this.calls.push(`new ${sessionId}`);
+    return { sessionId, models, currentModel: "model" };
+  }
+  async resumeSession(sessionId: string): Promise<AgentSession> {
+    this.calls.push(`resume ${sessionId}`);
+    if (this.resumeFails) throw new Error("resume");
+    return { sessionId, models, currentModel: "model" };
+  }
+  async setModel(id: string, slug: string) { this.calls.push(`model ${id} ${slug}`); }
+  async closeSession(id: string) { this.calls.push(`close ${id}`); }
+  prompt(input: Parameters<AgentConnection["prompt"]>[0]) {
+    this.calls.push(`prompt ${input.sessionId}`);
+    const response = deferred<TurnResult>();
+    this.prompts.push({ input, response });
+    return response.promise;
+  }
+  async close() { this.calls.push("exit"); }
+}
+
+function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number } = { cancelDeadlineMs: 20 }) {
+  const connections: FakeConnection[] = [];
+  const stored = new Map<string, string>();
+  const checks: PermissionCheck[] = [];
+  const reported: (readonly { slug: string; name: string }[])[] = [];
+  let ask: (check: PermissionCheck, signal: AbortSignal) => Promise<PermissionOutcome> = async () => "allowed";
+  const handlers: Array<(request: RequestPermissionRequest, signal: AbortSignal) => Promise<unknown>> = [];
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: async (input) => { handlers.push(input.permission); const connection = new FakeConnection(); connections.push(connection); return connection; },
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { stored.delete(id); },
+    },
+    askPermission: (check, signal) => { checks.push(check); return ask(check, signal); },
+    onModels: (value) => { reported.push(value); },
+  }, timing);
+  return { layer, connections, stored, checks, reported, handlers, permit: (value: RequestPermissionRequest, incoming = new AbortController().signal) => handlers.at(-1)!(value, incoming), setAsk: (value: typeof ask) => { ask = value; } };
+}
+
+function observer() {
+  const states: ConversationState[] = [];
+  const updates: AgentUpdate[] = [];
+  return { states, updates, onConversation: (state: ConversationState) => { states.push(state); }, onUpdate: (update: AgentUpdate) => { updates.push(update); }, beforePrompt: async () => {} };
+}
+async function tick() { await new Promise((resolve) => setTimeout(resolve, 0)); }
+const signal = () => new AbortController().signal;
+
+test("serializes three turns after a failed middle turn and switches models", async () => {
+  const { layer, connections } = setup();
+  const a = observer(); const b = observer(); const c = observer();
+  const first = layer.run(request("chat"), a, signal());
+  const second = layer.run(request("chat", "other"), b, signal());
+  const third = layer.run(request("chat", "other"), c, signal());
+  const middleFailure = new Error("middle");
+  const rejected = second.catch((error: unknown) => error);
+  await tick();
+  const connection = connections[0]!;
+  expect(connection.prompts).toHaveLength(1);
+  connection.prompts[0]!.response.resolve(result);
+  await first; await tick();
+  connection.prompts[1]!.response.reject(middleFailure);
+  expect(await rejected).toBe(middleFailure); await tick();
+  connection.prompts[2]!.response.resolve(result);
+  await third;
+  expect([a.states, b.states, c.states]).toEqual([["fresh"], ["continued"], ["continued"]]);
+  expect(connection.calls).toEqual(["new acp-1", "prompt acp-1", "model acp-1 other", "prompt acp-1", "prompt acp-1"]);
+});
+
+test("different sessions prompt concurrently on one connection", async () => {
+  const { layer, connections } = setup();
+  const a = layer.run(request("a"), observer(), signal());
+  const b = layer.run(request("b"), observer(), signal());
+  await tick();
+  expect(connections).toHaveLength(1);
+  expect(connections[0]!.prompts).toHaveLength(2);
+  for (const prompt of connections[0]!.prompts) prompt.response.resolve(result);
+  await Promise.all([a, b]);
+});
+
+test("resumes saved conversations and replaces a failed resume", async () => {
+  const { layer, connections, stored, reported } = setup();
+  stored.set("a", "saved");
+  const firstObserver = observer();
+  const first = layer.run(request("a"), firstObserver, signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  expect(firstObserver.states).toEqual(["resumed"]);
+  connections[0]!.exit.resolve(); await tick();
+  stored.set("b", "old");
+  const next = layer.listModels(); await next;
+  connections[1]!.resumeFails = true;
+  const secondObserver = observer();
+  const second = layer.run(request("b"), secondObserver, signal());
+  await tick(); connections[1]!.prompts[0]!.response.resolve(result); await second;
+  expect(secondObserver.states).toEqual(["fresh"]);
+  expect(stored.get("b")).toBe("acp-2");
+  expect(reported).toHaveLength(3);
+});
+
+test("reconnects and resumes after the connection closes", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  connections[0]!.exit.resolve(); await tick();
+  const nextObserver = observer();
+  const next = layer.run(request("a"), nextObserver, signal());
+  await tick(); connections[1]!.prompts[0]!.response.resolve(result); await next;
+  expect(nextObserver.states).toEqual(["resumed"]);
+  expect(connections[1]!.calls[0]).toBe("resume acp-1");
+  expect(connections[0]!.calls).toContain("exit");
+});
+
+test("routes permissions only to the active turn", async () => {
+  const { layer, connections, permit, checks, setAsk } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(await permit(permission("unknown"))).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  setAsk(async () => "denied");
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  expect(checks[0]).toMatchObject({ sessionID: "a", agent: "build", action: "edit" });
+  connections[0]!.prompts[0]!.response.resolve(result); await turn;
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
+});
+
+test("permission rejection cancels the prompt and preserves the original error", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const error = new Error("permission");
+  setAsk(async () => { throw error; });
+  const turn = layer.run(request("a"), observer(), signal());
+  const rejected = turn.catch((reason: unknown) => reason);
+  await tick();
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(connections[0]!.prompts[0]!.input.signal.aborted).toBe(true);
+  connections[0]!.prompts[0]!.response.resolve(result);
+  expect(await rejected).toBe(error);
+});
+
+test("aborting a pending permission cancels immediately and ignores late approval", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const pending = deferred<PermissionOutcome>();
+  setAsk(() => pending.promise);
+  const controller = new AbortController();
+  const turn = layer.run(request("a"), observer(), controller.signal);
+  const rejected = turn.catch((error: unknown) => error);
+  await tick();
+  const answer = permit(permission("acp-1"));
+  controller.abort();
+  expect(await answer).toEqual({ outcome: { outcome: "cancelled" } });
+  pending.resolve("allowed");
+  connections[0]!.prompts[0]!.response.resolve(result);
+  expect(await rejected).toMatchObject({ name: "AbortError" });
+});
+
+test("abandonment drops the stored conversation and blocks late updates", async () => {
+  const { layer, connections, stored } = setup();
+  const controller = new AbortController();
+  const firstObserver = observer(); const nextObserver = observer();
+  const first = layer.run(request("a"), firstObserver, controller.signal);
+  const rejected = first.catch((error: unknown) => error);
+  await tick(); controller.abort(); expect(await rejected).toMatchObject({ name: "AbortError" });
+  expect(stored.has("a")).toBe(false);
+  const next = layer.run(request("a"), nextObserver, signal());
+  await tick();
+  connections[0]!.prompts[0]!.input.onUpdate({ kind: "message", text: "late" });
+  expect(firstObserver.updates).toEqual([]);
+  expect(nextObserver.updates).toEqual([]);
+  expect(nextObserver.states).toEqual(["fresh"]);
+  connections[0]!.prompts[1]!.response.resolve(result); await next;
+  expect(connections[0]!.calls).toContain("close acp-1");
+});
+
+test("listModels uses a throwaway conversation and remove deletes persisted state", async () => {
+  const { layer, connections, stored, reported } = setup();
+  expect(await layer.listModels()).toEqual(models);
+  expect(connections[0]!.calls).toEqual(["new acp-1", "close acp-1"]);
+  expect(reported).toEqual([models]);
+  stored.set("saved", "old");
+  await layer.remove("saved");
+  expect(stored.has("saved")).toBe(false);
+  expect(connections[0]!.calls).toHaveLength(2);
+});
+
+test("already aborted queued turns do not prompt", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  const controller = new AbortController();
+  const second = layer.run(request("a"), observer(), controller.signal);
+  const rejected = second.catch((error: unknown) => error);
+  controller.abort(); await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await first; expect(await rejected).toMatchObject({ name: "AbortError" });
+  expect(connections[0]!.prompts).toHaveLength(1);
+});
+
+test("connect failure is shared by waiting sessions and the next call retries", async () => {
+  const failure = new Error("connection");
+  const pending = deferred<AgentConnection>();
+  const connection = new FakeConnection();
+  let count = 0;
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: () => { count++; return count === 1 ? pending.promise : Promise.resolve(connection); },
+    store: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+    askPermission: async () => "allowed",
+    onModels: () => {},
+  });
+  const first = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  const second = layer.run(request("b"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  expect(count).toBe(1);
+  pending.reject(failure);
+  expect(await first).toBe(failure);
+  expect(await second).toBe(failure);
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await next;
+  expect(count).toBe(2);
+});
+
+test("prompt updates reach the active observer and an aborted prompt can settle without abandonment", async () => {
+  const { layer, connections, stored } = setup();
+  const controller = new AbortController();
+  const firstObserver = observer();
+  const first = layer.run(request("a"), firstObserver, controller.signal);
+  const rejected = first.catch((error: unknown) => error);
+  await tick();
+  const prompt = connections[0]!.prompts[0]!;
+  prompt.input.onUpdate({ kind: "message", text: "hello" });
+  controller.abort();
+  prompt.response.resolve(result);
+  expect(await rejected).toMatchObject({ name: "AbortError" });
+  expect(firstObserver.updates).toEqual([{ kind: "message", text: "hello" }]);
+  expect(stored.get("a")).toBe("acp-1");
+  const nextObserver = observer();
+  const next = layer.run(request("a"), nextObserver, signal());
+  await tick(); connections[0]!.prompts[1]!.response.resolve(result); await next;
+  expect(nextObserver.states).toEqual(["continued"]);
+});
+
+test("remove aborts the active turn, closes its conversation and removes its mapping", async () => {
+  const { layer, connections, stored } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  const rejected = turn.catch((error: unknown) => error);
+  await tick();
+  await layer.remove("a");
+  expect(stored.has("a")).toBe(false);
+  expect(connections[0]!.calls).toContain("close acp-1");
+  expect(connections[0]!.prompts[0]!.input.signal.aborted).toBe(true);
+  connections[0]!.prompts[0]!.response.resolve(result);
+  expect(await rejected).toMatchObject({ name: "AbortError" });
+});
+
+test("a failed opening is retried by the next queued turn", async () => {
+  const failure = new Error("opening");
+  const connection = new FakeConnection();
+  const open = connection.newSession.bind(connection);
+  let attempts = 0;
+  connection.newSession = async () => {
+    attempts++;
+    if (attempts === 1) throw failure;
+    return open();
+  };
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: async () => connection,
+    store: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+    askPermission: async () => "allowed",
+    onModels: () => {},
+  });
+  const first = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  const second = layer.run(request("a"), observer(), signal());
+  expect(await first).toBe(failure);
+  await tick(); connection.prompts[0]!.response.resolve(result); await second;
+  expect(attempts).toBe(2);
+});
+
+test("a late permission rejection after cancellation is ignored", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const pending = deferred<PermissionOutcome>();
+  setAsk(() => pending.promise);
+  const controller = new AbortController();
+  const turn = layer.run(request("a"), observer(), controller.signal);
+  const rejected = turn.catch((error: unknown) => error);
+  await tick();
+  const answer = permit(permission("acp-1"));
+  await tick();
+  controller.abort();
+  expect(await answer).toEqual({ outcome: { outcome: "cancelled" } });
+  pending.reject(new Error("late"));
+  connections[0]!.prompts[0]!.response.reject(new Error("prompt"));
+  expect(await rejected).toMatchObject({ name: "AbortError" });
+});
+
+test("pending permission is cancelled when its prompt finishes", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const pending = deferred<PermissionOutcome>();
+  setAsk(() => pending.promise);
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  const answer = permit(permission("acp-1"));
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await turn;
+  pending.resolve("allowed");
+  expect(await answer).toEqual({ outcome: { outcome: "cancelled" } });
+});
+
+test("permission during model switching is cancelled without asking", async () => {
+  const { layer, connections, permit, checks } = setup();
+  await layer.listModels();
+  const switchModel = deferred<void>();
+  connections[0]!.setModel = () => switchModel.promise;
+  const turn = layer.run(request("a", "other"), observer(), signal());
+  await tick();
+  expect(await permit(permission("acp-2"))).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(checks).toHaveLength(0);
+  switchModel.resolve();
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await turn;
+});
+
+test("permission without allow_once is cancelled without asking", async () => {
+  const { layer, connections, permit, checks } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(await permit({ ...permission("acp-1"), options: [{ kind: "allow_always", optionId: "always", name: "Always" }] })).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(checks).toHaveLength(0);
+  connections[0]!.prompts[0]!.response.resolve(result); await turn;
+});
+
+test("remove invalidates an opening and all previously queued turns", async () => {
+  const { layer, connections, stored } = setup();
+  await layer.listModels();
+  const opening = deferred<AgentSession>();
+  const connection = connections[0]!;
+  const open = connection.newSession.bind(connection);
+  connection.newSession = () => opening.promise;
+  const first = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  const queued = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick(); await layer.remove("a");
+  connection.newSession = open;
+  opening.resolve({ sessionId: "late", models, currentModel: "model" });
+  expect(await first).toMatchObject({ name: "AbortError" });
+  expect(await queued).toMatchObject({ name: "AbortError" });
+  expect(stored.has("a")).toBe(false);
+  expect(connection.calls).toContain("close late");
+  expect(connection.prompts).toHaveLength(0);
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await next;
+});
+
+test("close waits for an in-flight connection and its shutdown", async () => {
+  const pending = deferred<AgentConnection>();
+  const connection = new FakeConnection();
+  const childClose = deferred<void>();
+  connection.close = () => { connection.calls.push("exit"); return childClose.promise; };
+  let count = 0;
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: () => { count++; return pending.promise; },
+    store: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+    askPermission: async () => "allowed",
+    onModels: () => {},
+  });
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  let done = false;
+  const closed = layer.close().then(() => { done = true; });
+  await tick(); expect(done).toBe(false);
+  expect(await layer.listModels().catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  expect(await layer.run(request("b"), observer(), signal()).catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  expect(await Promise.race([turn, new Promise((resolve) => setTimeout(() => resolve("blocked"), 10))])).toMatchObject({ name: "AbortError" });
+  pending.resolve(connection);
+  await tick();
+  expect(connection.calls).toContain("exit");
+  expect(done).toBe(false);
+  childClose.resolve(); await closed;
+  expect(count).toBe(1);
+});
+
+test("abandonment releases the queue while storage removal is pending", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, string>();
+  const removal = deferred<void>();
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { await removal.promise; stored.delete(id); },
+    },
+    askPermission: async () => "allowed",
+    onModels: () => {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort();
+  expect(await Promise.race([first, new Promise((resolve) => setTimeout(() => resolve("blocked"), 30))])).toMatchObject({ name: "AbortError" });
+  const nextObserver = observer();
+  const next = layer.run(request("a"), nextObserver, signal());
+  await tick();
+  expect(nextObserver.states).toEqual(["fresh"]);
+  expect(connection.calls).not.toContain("resume acp-1");
+  connection.prompts[1]!.response.resolve(result); await next;
+  removal.resolve();
+  await tick();
+  expect(stored.get("a")).toBe("acp-2");
+});
+
+test("a failed model switch preserves the previous model for the next turn", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  const failure = new Error("switch");
+  connections[0]!.setModel = async () => { throw failure; };
+  expect(await layer.run(request("a", "other"), observer(), signal()).catch((error: unknown) => error)).toBe(failure);
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[1]!.response.resolve(result); await next;
+});
+
+test("remove waits for an opening store write before removing its mapping", async () => {
+  const connection = new FakeConnection();
+  const write = deferred<void>();
+  const stored = new Map<string, string>();
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { await write.promise; stored.set(id, value); },
+      remove: async (id) => { stored.delete(id); },
+    },
+    askPermission: async () => "allowed",
+    onModels: () => {},
+  });
+  const first = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  const removal = layer.remove("a");
+  write.resolve();
+  await removal;
+  expect(await first).toMatchObject({ name: "AbortError" });
+  expect(stored.has("a")).toBe(false);
+  expect(connection.prompts).toHaveLength(0);
+});
+
+test("closing the layer cancels pending permissions and aborts the active prompt", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const pending = deferred<PermissionOutcome>();
+  setAsk(() => pending.promise);
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  const answer = permit(permission("acp-1"));
+  await tick();
+  await layer.close();
+  expect(await answer).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(connections[0]!.prompts[0]!.input.signal.aborted).toBe(true);
+  pending.reject(new Error("late"));
+});
+
+test("closeSession failure does not block removal or subsequent turns", async () => {
+  const { layer, connections, stored } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  connections[0]!.closeSession = async () => { throw new Error("unresponsive"); };
+  await layer.remove("a");
+  expect(stored.has("a")).toBe(false);
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[1]!.response.resolve(result); await next;
+});
+
+test("retired connection cannot authorize a resumed session", async () => {
+  const { layer, connections, handlers, checks } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  connections[0]!.exit.resolve(); await tick();
+  const next = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(await handlers[0]!(permission("acp-1"), signal())).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(checks).toHaveLength(0);
+  expect(await handlers[1]!(permission("acp-1"), signal())).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  connections[1]!.prompts[0]!.response.resolve(result); await next;
+});
+
+test("permission signal aborts when a prompt finishes and when the agent withdraws", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const signals: AbortSignal[] = [];
+  const pending = deferred<PermissionOutcome>();
+  setAsk((_check, permissionSignal) => { signals.push(permissionSignal); return pending.promise; });
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  const withdrawn = new AbortController();
+  const first = permit(permission("acp-1"), withdrawn.signal);
+  await tick(); withdrawn.abort();
+  expect(await first).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(signals[0]!.aborted).toBe(true);
+  const second = permit(permission("acp-1"));
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result); await turn;
+  expect(await second).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(signals[1]!.aborted).toBe(true);
+  pending.reject(new Error("late"));
+});
+
+test("unresponsive model switch retires the connection and retries after resume", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  const failure = new AgentFailure("unresponsive", "timeout");
+  connections[0]!.setModel = async () => { throw failure; };
+  expect(await layer.run(request("a", "other"), observer(), signal()).catch((error: unknown) => error)).toBe(failure);
+  await tick();
+  expect(connections[0]!.calls).toContain("exit");
+  const next = layer.run(request("a", "other"), observer(), signal());
+  await tick();
+  expect(connections[1]!.calls).toContain("resume acp-1");
+  expect(connections[1]!.calls).toContain("model acp-1 other");
+  connections[1]!.prompts[0]!.response.resolve(result); await next;
+});
+
+test("unresponsive opening retires the connection before retry", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const failure = new AgentFailure("unresponsive", "timeout");
+  connections[0]!.newSession = async () => { throw failure; };
+  expect(await layer.run(request("a"), observer(), signal()).catch((error: unknown) => error)).toBe(failure);
+  await tick(); expect(connections[0]!.calls).toContain("exit");
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connections[1]!.prompts[0]!.response.resolve(result); await next;
+});
+
+test("close waits for an established connection to shut down", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const pending = deferred<void>();
+  connections[0]!.close = () => pending.promise;
+  let finished = false;
+  const closing = layer.close().then(() => { finished = true; });
+  await tick();
+  expect(finished).toBe(false);
+  pending.resolve();
+  await closing;
+  expect(finished).toBe(true);
+});
+
+test("unresponsive resume and closeSession retire the connection", async () => {
+  const { layer, connections, stored } = setup();
+  await layer.listModels();
+  stored.set("a", "saved");
+  const failure = new AgentFailure("unresponsive", "timeout");
+  connections[0]!.resumeSession = async () => { throw failure; };
+  expect(await layer.run(request("a"), observer(), signal()).catch((error: unknown) => error)).toBe(failure);
+  await tick();
+  expect(connections[0]!.calls).toContain("exit");
+  await layer.listModels();
+  connections[1]!.closeSession = async () => { throw failure; };
+  expect(await layer.listModels().catch((error: unknown) => error)).toBe(failure);
+  await tick();
+  expect(connections[1]!.calls).toContain("exit");
+});
+
+test("answered permissions end their own signal without aborting the turn", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  let permissionSignal: AbortSignal | undefined;
+  setAsk(async (_check, value) => { permissionSignal = value; return "allowed"; });
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  expect(permissionSignal?.aborted).toBe(true);
+  expect(connections[0]!.prompts[0]!.input.signal.aborted).toBe(false);
+  connections[0]!.prompts[0]!.response.resolve(result); await turn;
+});
+
+test("an already withdrawn permission does not ask the host", async () => {
+  const { layer, connections, permit, checks } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  const incoming = new AbortController();
+  incoming.abort();
+  expect(await permit(permission("acp-1"), incoming.signal)).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(checks).toHaveLength(0);
+  connections[0]!.prompts[0]!.response.resolve(result); await turn;
+});
+
+test("beforePrompt follows conversation and model switch immediately before prompt", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const events: string[] = [];
+  const connection = connections[0]!;
+  connection.setModel = async () => { events.push("model"); };
+  const prompt = connection.prompt.bind(connection);
+  connection.prompt = (input) => { events.push("prompt"); return prompt(input); };
+  const turn = layer.run(request("a", "other"), {
+    ...observer(), onConversation: () => { events.push("conversation"); },
+    beforePrompt: async () => { events.push("before"); },
+  }, signal());
+  await tick();
+  expect(events).toEqual(["conversation", "model", "before", "prompt"]);
+  connection.prompts[0]!.response.resolve(result); await turn;
+});
+
+test("beforePrompt rejection stops the turn and preserves its error", async () => {
+  const { layer, connections, permit, checks } = setup();
+  const controller = new AbortController();
+  const gate = deferred<void>();
+  const first = layer.run(request("a"), { ...observer(), beforePrompt: () => gate.promise }, controller.signal).catch((error: unknown) => error);
+  await tick();
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
+  const failure = new Error("write");
+  controller.abort(); gate.reject(failure);
+  expect(await first).toBe(failure);
+  expect(checks).toHaveLength(0);
+  expect(connections[0]!.prompts).toHaveLength(0);
+  const second = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connections[0]!.prompts).toHaveLength(1);
+  connections[0]!.prompts[0]!.response.resolve(result); await second;
+});
+
+test("abort during a successful beforePrompt prevents prompt", async () => {
+  const { layer, connections } = setup();
+  const controller = new AbortController();
+  const gate = deferred<void>();
+  const turn = layer.run(request("a"), { ...observer(), beforePrompt: () => gate.promise }, controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); gate.resolve();
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(connections[0]!.prompts).toHaveLength(0);
+});
+
+test("delivery gate rejection leaves the conversation usable", async () => {
+  const { layer, connections } = setup();
+  const failure = new Error("storage");
+  const first = layer.run(request("a"), { ...observer(), beforePrompt: async () => { throw failure; } }, signal()).catch((error: unknown) => error);
+  const nextObserver = observer();
+  const second = layer.run(request("a"), nextObserver, signal());
+  expect(await first).toBe(failure);
+  await tick();
+  expect(nextObserver.states).toEqual(["continued"]);
+  expect(connections[0]!.prompts).toHaveLength(1);
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await second;
+});
+
+test("shutdown deadline covers an unresolved connect", async () => {
+  const pending = deferred<AgentConnection>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: () => pending.promise,
+    store: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+    askPermission: async () => "allowed", onModels: () => {},
+  }, { closeDeadlineMs: 5 });
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  expect(await layer.close().catch((error: unknown) => error)).toMatchObject({ reason: "other", message: "The Antigravity CLI did not exit." });
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  const connection = new FakeConnection();
+  pending.resolve(connection);
+  await tick();
+  expect(connection.calls).toContain("exit");
+});
+
+test("shutdown succeeds when an in-flight connect rejects", async () => {
+  const pending = deferred<AgentConnection>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: () => pending.promise,
+    store: { get: async () => undefined, set: async () => {}, remove: async () => {} },
+    askPermission: async () => "allowed", onModels: () => {},
+  }, { closeDeadlineMs: 30 });
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  const closing = layer.close();
+  pending.reject(new Error("connect"));
+  await closing;
+  expect(await turn).toMatchObject({ name: "AbortError" });
+});
+
+test("shutdown reports an earlier retired connection close failure", async () => {
+  const { layer, connections } = setup({ closeDeadlineMs: 20 });
+  await layer.listModels();
+  connections[0]!.close = async () => { throw new Error("close"); };
+  connections[0]!.newSession = async () => { throw new AgentFailure("unresponsive", "timeout"); };
+  await layer.run(request("a"), observer(), signal()).catch(() => {});
+  await tick();
+  expect(await layer.close().catch((error: unknown) => error)).toMatchObject({ reason: "other", message: "The Antigravity CLI did not exit." });
+});
+
+test("shutdown reports a current connection close failure", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  connections[0]!.close = async () => { throw new Error("close"); };
+  expect(await layer.close().catch((error: unknown) => error)).toMatchObject({ reason: "other", message: "The Antigravity CLI did not exit." });
+});
+
+test("permission cleanup delays only the same session queue", async () => {
+  const { layer, connections, permit, setAsk } = setup({ permissionDrainMs: 100 });
+  const cleanup = deferred<PermissionOutcome>();
+  setAsk(() => cleanup.promise);
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); const answer = permit(permission("acp-1")); await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await first; await answer;
+  const next = layer.run(request("a"), observer(), signal());
+  const other = layer.run(request("b"), observer(), signal());
+  await tick();
+  expect(connections[0]!.prompts).toHaveLength(2);
+  expect(connections[0]!.prompts[1]!.input.sessionId).not.toBe("acp-1");
+  cleanup.resolve("denied");
+  await tick(); expect(connections[0]!.prompts).toHaveLength(3);
+  connections[0]!.prompts[1]!.response.resolve(result);
+  connections[0]!.prompts[2]!.response.resolve(result);
+  await Promise.all([next, other]);
+});
+
+test("permission drain deadline releases the next turn", async () => {
+  const { layer, connections, permit, setAsk } = setup({ permissionDrainMs: 5 });
+  const cleanup = deferred<PermissionOutcome>();
+  setAsk(() => cleanup.promise);
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); const answer = permit(permission("acp-1")); await tick();
+  connections[0]!.prompts[0]!.response.resolve(result); await first; await answer;
+  const next = layer.run(request("a"), observer(), signal());
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  expect(connections[0]!.prompts).toHaveLength(2);
+  connections[0]!.prompts[1]!.response.resolve(result); await next;
+  cleanup.reject(new Error("late"));
+});
+
+test("shutdown waits for a retired connection's in-flight close", async () => {
+  const { layer, connections } = setup({ closeDeadlineMs: 100 });
+  await layer.listModels();
+  const pending = deferred<void>();
+  connections[0]!.close = () => pending.promise;
+  connections[0]!.newSession = async () => { throw new AgentFailure("unresponsive", "timeout"); };
+  await layer.run(request("a"), observer(), signal()).catch(() => {});
+  let finished = false;
+  const closing = layer.close().then(() => { finished = true; });
+  await tick(); expect(finished).toBe(false);
+  pending.resolve(); await closing;
+  expect(finished).toBe(true);
+});
+
+test("shutdown rejects when a connection does not exit by the deadline", async () => {
+  const { layer, connections } = setup({ closeDeadlineMs: 5 });
+  await layer.listModels();
+  const pending = deferred<void>();
+  connections[0]!.close = () => pending.promise;
+  const closing = layer.close();
+  expect(layer.close()).toBe(closing);
+  const failure = await closing.catch((error: unknown) => error);
+  expect(failure).toMatchObject({ reason: "other", message: "The Antigravity CLI did not exit." });
+  expect(await layer.close().catch((error: unknown) => error)).toBe(failure);
+  pending.resolve();
+});
+
+test("early failures and invalidated turns never call beforePrompt", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  let called = 0;
+  const observed = { ...observer(), beforePrompt: async () => { called++; } };
+  const failure = new Error("model");
+  connections[0]!.setModel = async () => { throw failure; };
+  expect(await layer.run(request("a", "other"), observed, signal()).catch((error: unknown) => error)).toBe(failure);
+  const controller = new AbortController();
+  controller.abort();
+  expect(await layer.run(request("a"), observed, controller.signal).catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  const opening = deferred<AgentSession>();
+  connections[0]!.newSession = () => opening.promise;
+  const removed = layer.run(request("b"), observed, signal()).catch((error: unknown) => error);
+  const queued = layer.run(request("b"), observed, signal()).catch((error: unknown) => error);
+  await tick(); await layer.remove("b");
+  opening.resolve({ sessionId: "late", models, currentModel: "model" });
+  expect(await removed).toMatchObject({ name: "AbortError" });
+  expect(await queued).toMatchObject({ name: "AbortError" });
+  const failed = new Error("opening");
+  connections[0]!.newSession = async () => { throw failed; };
+  expect(await layer.run(request("c"), observed, signal()).catch((error: unknown) => error)).toBe(failed);
+  await layer.close();
+  expect(await layer.run(request("d"), observed, signal()).catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  expect(called).toBe(0);
+});
+
+test("a turn without permission tasks releases its queue immediately", async () => {
+  const { layer, connections } = setup({ permissionDrainMs: 100 });
+  const first = layer.run(request("a"), observer(), signal());
+  const second = layer.run(request("a"), observer(), signal());
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await first; await tick();
+  expect(connections[0]!.prompts).toHaveLength(2);
+  connections[0]!.prompts[1]!.response.resolve(result); await second;
+});

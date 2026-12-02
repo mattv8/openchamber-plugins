@@ -1,0 +1,288 @@
+import { resolveBinary } from "./acp/binary.js";
+import { startAgent } from "./acp/client.js";
+import { createSessionLayer } from "./acp/session.js";
+import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
+import { createConversationStore } from "./conversation-store.js";
+import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
+import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
+import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
+import { createPermissionBridge } from "./permission-bridge.js";
+import { localCompactionSummary, localTitle } from "./side-requests.js";
+import { DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
+import { createInputRegistry, createOutbox, firstSubmittedText, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
+import { PLUGIN_VERSION } from "./version.js";
+
+const PLUGIN_ID = "openchamber.antigravity";
+const MODELS_KEY = "models";
+const SESSION_DELETED = "session.deleted";
+const SAVE_FAILED_MESSAGE = "Could not save the Antigravity model list.";
+const CLOSE_UNCONFIRMED_MESSAGE = "Could not confirm that the Antigravity CLI exited.";
+const HOOK_SCOPE = { providerID: PROVIDER_ID };
+
+export interface PluginRuntime {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly platform: NodeJS.Platform;
+  readonly homedir: string;
+  readonly isFile: (path: string) => boolean;
+  readonly warn: (message: string) => void;
+  /** Passed through to model discovery; tests shorten it. */
+  readonly discoveryDelaysMs?: readonly number[];
+}
+
+interface ProviderState {
+  models: readonly AgentModel[];
+  groups: readonly ModelGroup[];
+  /** False while another plugin or a built-in provides `antigravity`; every hook then stays out of the way. */
+  owned: boolean;
+}
+
+/** What a request's input needs between the prompt hook, the context hook, the model and the session's removal. */
+interface InputState {
+  readonly registry: InputRegistry;
+  readonly outbox: Outbox;
+}
+
+interface Discovery {
+  startOnce(): void;
+  stop(): void;
+}
+
+type RegistrationStep = () => Promise<Registration>;
+
+function sameModels(left: readonly AgentModel[], right: readonly AgentModel[]): boolean {
+  return left.length === right.length
+    && left.every((model, index) => model.slug === right[index]?.slug && model.name === right[index]?.name);
+}
+
+async function saveModels(ctx: PluginContext, models: readonly AgentModel[]): Promise<void> {
+  await ctx.storage.set(MODELS_KEY, models.map((model) => ({ slug: model.slug, name: model.name })));
+  await ctx.provider.reload();
+}
+
+function createModelSink(ctx: PluginContext, state: ProviderState, warn: PluginRuntime["warn"]): (models: readonly AgentModel[]) => void {
+  return (models) => {
+    // A list that arrives after another plugin took the provider is not this plugin's to store.
+    if (!state.owned || sameModels(models, state.models)) return;
+    state.models = models;
+    state.groups = groupModels(models);
+    saveModels(ctx, models).catch(() => warn(LOG_PREFIX + SAVE_FAILED_MESSAGE));
+  };
+}
+
+function offerProvider(editor: ProviderEditor, state: ProviderState, hasBinary: boolean): void {
+  // A replay never shows this plugin's own earlier record, so an existing one belongs to someone else.
+  const takenByOthers = editor.get(PROVIDER_ID) !== undefined;
+  const nothingToOffer = state.groups.length === 0 && !hasBinary;
+  state.owned = !takenByOthers && !nothingToOffer;
+  if (!state.owned) return;
+  editor.add({
+    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE },
+    models: state.groups.map(toModelInfo),
+  });
+}
+
+// The host's session reads can fail; a failed read yields no stored records, which fails closed.
+async function storedRecords(ctx: PluginContext, sessionID: string): Promise<unknown> {
+  try {
+    return await ctx.session.context({ sessionID });
+  } catch {
+    return undefined;
+  }
+}
+
+async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: string, messages: readonly RequestMessage[]): Promise<SubmittedInput | undefined> {
+  let pending: readonly string[];
+  try {
+    await outbox.track(sessionID);
+    pending = await outbox.pending(sessionID);
+  } catch {
+    // Without the outbox nothing can be told apart from history, so the request sends nothing.
+    return undefined;
+  }
+  return submittedInput(messages, await storedRecords(ctx, sessionID), pending);
+}
+
+// The ids leave the outbox only here, durably, once the agent is about to be prompted. A failed write stops the turn.
+async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: readonly string[]): Promise<void> {
+  try {
+    await outbox.handedOver(sessionID, messageIDs);
+  } catch {
+    throw new DeliveryNotRecorded();
+  }
+}
+
+function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState): RegistrationStep[] {
+  return [
+    () => ctx.aisdk.hook("sdk", (input) => {
+      if (!state.owned || input.package !== SDK_PACKAGE) return;
+      input.sdk = {
+        languageModel: (modelID) => createLanguageModel(modelID, {
+          run: (request, observer, signal) => layer.run(request, observer, signal),
+          groups: () => state.groups,
+          takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
+          beforeSend: (sessionID, messageIDs) => recordHandover(inputs.outbox, sessionID, messageIDs),
+        }),
+      };
+    }, HOOK_SCOPE),
+    () => ctx.session.hook("model.request", (input) => {
+      if (!state.owned) return;
+      input.headers[KIND_HEADER] = input.kind;
+      input.headers[AGENT_HEADER] = input.agent;
+    }, HOOK_SCOPE),
+    // Unscoped: a primary request another provider serves answers the notes it covered, so they must not reach this provider later.
+    () => ctx.session.hook("model.request", async (input) => {
+      if (input.kind !== "primary" || input.model.providerID === PROVIDER_ID) return;
+      await inputs.outbox.clear(input.sessionID);
+    }),
+    // Unscoped and unowned: a session can switch to this provider later, and its submissions must already be recorded.
+    () => ctx.session.hook("prompt", (input) => inputs.outbox.submitted(input.sessionID, input.messageID)),
+    () => ctx.session.hook("context", async (input) => {
+      if (!state.owned) return;
+      input.options[INPUT_OPTION] = inputs.registry.offer(input.sessionID, await submittedFor(ctx, inputs.outbox, input.sessionID, input.messages));
+    }, HOOK_SCOPE),
+    () => ctx.session.hook("title", async (input) => {
+      if (state.owned) input.result = localTitle(input.messages, firstSubmittedText(await storedRecords(ctx, input.sessionID)));
+    }, HOOK_SCOPE),
+    () => ctx.session.hook("compaction", (input) => {
+      if (state.owned) input.result = { summary: localCompactionSummary(input.messages) };
+    }, HOOK_SCOPE),
+    () => ctx.session.hook("retry", (input) => {
+      // Replaying a turn would run the agent's tools a second time.
+      if (state.owned) input.decision = { retry: false };
+    }, HOOK_SCOPE),
+  ];
+}
+
+function deletedSessionID(data: unknown): string | undefined {
+  if (typeof data !== "object" || data === null || !("sessionID" in data)) return undefined;
+  return typeof data.sessionID === "string" ? data.sessionID : undefined;
+}
+
+async function removeDeletedSessions(events: AsyncIterator<{ readonly data: unknown }>, layer: SessionLayer, inputs: InputState): Promise<void> {
+  for (let next = await events.next(); !next.done; next = await events.next()) {
+    const sessionID = deletedSessionID(next.value.data);
+    if (sessionID === undefined) continue;
+    inputs.registry.forget(sessionID);
+    await layer.remove(sessionID).catch(() => undefined);
+    await inputs.outbox.forget(sessionID);
+  }
+}
+
+// Returns a stop function that only asks the event feed to finish: cleanup never waits for the removal loop.
+function watchDeletedSessions(ctx: PluginContext, layer: SessionLayer, inputs: InputState): () => void {
+  const events = ctx.event.subscribe({ types: [SESSION_DELETED] })[Symbol.asyncIterator]();
+  void removeDeletedSessions(events, layer, inputs).catch(() => undefined);
+  return () => { void quietly(async () => { await events.return?.(); }); };
+}
+
+// A cleanup step that fails must not stop the remaining steps or reject the cleanup.
+async function quietly(step: () => Promise<void> | void): Promise<void> {
+  try {
+    await step();
+  } catch {
+    // Nothing to do: the remaining cleanup steps still run.
+  }
+}
+
+// An exit that cannot be confirmed is reported, and cleanup still resolves.
+async function closeLayer(layer: SessionLayer, warn: PluginRuntime["warn"]): Promise<void> {
+  try {
+    await layer.close();
+  } catch {
+    warn(LOG_PREFIX + CLOSE_UNCONFIRMED_MESSAGE);
+  }
+}
+
+async function disposeAll(registrations: readonly Registration[]): Promise<void> {
+  await Promise.all(registrations.map((registration) => quietly(() => registration.dispose())));
+}
+
+// Registers one step at a time, so a failure disposes exactly the registrations already made.
+async function registerInOrder(steps: readonly RegistrationStep[]): Promise<Registration[]> {
+  const made: Registration[] = [];
+  try {
+    for (const step of steps) made.push(await step());
+  } catch (error: unknown) {
+    await disposeAll(made);
+    throw error;
+  }
+  return made;
+}
+
+// Ownership is checked when an attempt starts and when its result arrives. A result obtained without ownership
+// counts as empty, so discovery keeps trying once ownership returns.
+async function listWhileOwned(layer: SessionLayer, state: ProviderState): Promise<readonly AgentModel[]> {
+  if (!state.owned) return [];
+  const models = await layer.listModels();
+  return state.owned ? models : [];
+}
+
+function createDiscovery(layer: SessionLayer, state: ProviderState, runtime: PluginRuntime): Discovery {
+  let running: ModelDiscovery | undefined;
+  let stopped = false;
+  return {
+    startOnce: () => {
+      if (stopped || running !== undefined) return;
+      running = startModelDiscovery({
+        listModels: () => listWhileOwned(layer, state),
+        warn: runtime.warn,
+        ...(runtime.discoveryDelaysMs === undefined ? {} : { delaysMs: runtime.discoveryDelaysMs }),
+      });
+    },
+    stop: () => {
+      stopped = true;
+      running?.stop();
+    },
+  };
+}
+
+function once(run: () => Promise<void>): () => Promise<void> {
+  let result: Promise<void> | undefined;
+  return () => (result ??= run());
+}
+
+async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() => Promise<void>) | void> {
+  // A remote workspace cannot run a CLI on this machine.
+  if (ctx.location.workspaceID !== undefined) return;
+
+  const models = parseCachedModels(await ctx.storage.get(MODELS_KEY));
+  const state: ProviderState = { models, groups: groupModels(models), owned: false };
+  const binary = (): string | undefined => resolveBinary(runtime);
+  const layer = createSessionLayer({
+    directory: ctx.location.directory,
+    connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission }),
+    askPermission: createPermissionBridge(ctx.permission),
+    store: createConversationStore(ctx.storage),
+    onModels: createModelSink(ctx, state, runtime.warn),
+  });
+  const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage) };
+  const discovery = createDiscovery(layer, state, runtime);
+
+  let registrations: Registration[];
+  try {
+    registrations = await registerInOrder([
+      () => ctx.provider.transform((editor) => {
+        const hasBinary = binary() !== undefined;
+        offerProvider(editor, state, hasBinary);
+        // The host runs this callback when it builds its catalog, after setup returned, so discovery starts here.
+        // It runs only for the provider this plugin owns: another plugin's `antigravity` must not start an agent.
+        if (state.owned && state.groups.length === 0 && hasBinary) discovery.startOnce();
+      }),
+      ...registerHooks(ctx, state, layer, inputs),
+    ]);
+  } catch (error: unknown) {
+    await closeLayer(layer, runtime.warn);
+    throw error;
+  }
+  const stopWatching = watchDeletedSessions(ctx, layer, inputs);
+  return once(async () => {
+    discovery.stop();
+    stopWatching();
+    await disposeAll(registrations);
+    await closeLayer(layer, runtime.warn);
+  });
+}
+
+export function createPlugin(runtime: PluginRuntime): Plugin {
+  return { id: PLUGIN_ID, setup: (ctx) => setup(ctx, runtime) };
+}

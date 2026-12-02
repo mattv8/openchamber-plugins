@@ -1,0 +1,357 @@
+import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { PROVIDER_ID, resolveSlug } from "./catalog.js";
+import type { ModelGroup } from "./catalog.js";
+import { normalizeToolName } from "./tool-name.js";
+import { TurnDeclined } from "./types.js";
+import type { AgentUpdate, SessionLayer, SubmittedInput, ToolCallReport, TurnResult } from "./types.js";
+
+export const SESSION_HEADER = "x-opencode-session-id";
+export const KIND_HEADER = "x-openchamber-antigravity-kind";
+export const AGENT_HEADER = "x-openchamber-antigravity-agent";
+export const INPUT_OPTION = "openchamberAntigravityInput";
+export const MISSING_AGENT_MESSAGE = "Antigravity could not tell which agent is running this turn.";
+export const NO_INPUT_NOTICE = "_Antigravity only answers messages you send. It did not see the last update in this session._";
+export const REFUSAL_MESSAGE = "Antigravity models only answer chat messages. Pick a different Small Model in Settings → Sessions.";
+export const FRESH_NOTICE = "_Antigravity has not seen the earlier messages in this session. Repeat anything it needs to know._";
+export const DECLINED_NOTICE = "_Stopped because a permission request was declined._";
+export const TOOL_RESULT_LIMIT = 20_000;
+const CUT_NOTICE = `[Output cut at ${TOOL_RESULT_LIMIT.toLocaleString("en-US")} characters]`;
+const DIFF_CONTEXT_LINES = 3;
+const FINAL_NEWLINE_ADDED = "(final newline added)";
+const FINAL_NEWLINE_REMOVED = "(final newline removed)";
+
+export interface Dependencies {
+  readonly run: SessionLayer["run"];
+  readonly groups: () => readonly ModelGroup[];
+  /** The submitted input offered for this session under this token; undefined when missing, unknown, taken, or offered for another session. */
+  readonly takeInput: (token: string | undefined, sessionID: string) => SubmittedInput | undefined;
+  /** Awaited just before this request's messages are handed to the agent. A rejection stops the turn before anything is sent. */
+  readonly beforeSend: (sessionID: string, messageIDs: readonly string[]) => Promise<void>;
+}
+
+export function hasEarlierTurns(options: LanguageModelV3CallOptions): boolean {
+  return options.prompt.some((message) => message.role === "assistant");
+}
+
+type ResultStatus = "completed" | "failed" | "incomplete";
+export interface RenderedCall extends ToolCallReport { readonly toolName: string }
+
+interface ResultWriter {
+  readonly full: boolean;
+  line(text: string, prefix?: string): void;
+  result(): string;
+}
+
+function createResultWriter(): ResultWriter {
+  let text = "";
+  let cut = false;
+  return {
+    get full() { return cut; },
+    line(value, prefix = "") {
+      if (cut) return;
+      const separator = text ? "\n" : "";
+      const available = TOOL_RESULT_LIMIT - text.length;
+      const needed = separator.length + prefix.length + value.length;
+      text += (separator + prefix).slice(0, available);
+      text += value.slice(0, Math.max(0, TOOL_RESULT_LIMIT - text.length));
+      if (needed > available) cut = true;
+    },
+    result() {
+      return cut ? `${text.slice(0, TOOL_RESULT_LIMIT - CUT_NOTICE.length - 1)}\n${CUT_NOTICE}` : text;
+    },
+  };
+}
+
+function lineEnd(text: string, start: number): number {
+  const end = text.indexOf("\n", start);
+  return end < 0 ? text.length : end;
+}
+
+function hasLine(text: string, start: number, limit: number): boolean {
+  return start < limit || (start === limit && limit > 0 && text[limit - 1] === "\n");
+}
+
+function sameLine(left: string, start: number, end: number, right: string, otherStart: number, otherEnd: number): boolean {
+  if (end > start && left[end - 1] === "\r") end--;
+  if (otherEnd > otherStart && right[otherEnd - 1] === "\r") otherEnd--;
+  if (end - start !== otherEnd - otherStart) return false;
+  for (let index = 0; index < end - start; index++) {
+    if (left[start + index] !== right[otherStart + index]) return false;
+  }
+  return true;
+}
+
+function writeLines(writer: ResultWriter, text: string, start: number, end: number, prefix: string): void {
+  while (start < end && !writer.full) {
+    const next = Math.min(lineEnd(text, start), end);
+    const contentEnd = next > start && text[next - 1] === "\r" ? next - 1 : next;
+    writer.line(text.slice(start, Math.min(contentEnd, start + TOOL_RESULT_LIMIT)), prefix);
+    if (contentEnd - start > TOOL_RESULT_LIMIT) writer.line("x".repeat(TOOL_RESULT_LIMIT));
+    start = next + 1;
+  }
+}
+
+function writeDiff(writer: ResultWriter, path: string, oldText: string | null, newText: string): void {
+  if (oldText === null) {
+    writer.line(`Created ${path}`);
+    writer.line(newText);
+    return;
+  }
+  writer.line(`--- ${path}`);
+  if (oldText === newText) {
+    writer.line("(no changes)");
+    return;
+  }
+  // A trailing terminator is not an extra line; each earlier terminator can delimit a blank line.
+  const oldHasNewline = oldText.endsWith("\n");
+  const newHasNewline = newText.endsWith("\n");
+  const oldLimit = oldText.length - (oldHasNewline ? 1 : 0);
+  const newLimit = newText.length - (newHasNewline ? 1 : 0);
+  let oldStart = 0;
+  let newStart = 0;
+  let line = 1;
+  const context: string[] = [];
+  while (hasLine(oldText, oldStart, oldLimit) && hasLine(newText, newStart, newLimit)) {
+    const oldEnd = Math.min(lineEnd(oldText, oldStart), oldLimit);
+    const newEnd = Math.min(lineEnd(newText, newStart), newLimit);
+    if (!sameLine(oldText, oldStart, oldEnd, newText, newStart, newEnd)) break;
+    const contentEnd = oldEnd > oldStart && oldText[oldEnd - 1] === "\r" ? oldEnd - 1 : oldEnd;
+    context.push(oldText.slice(oldStart, Math.min(contentEnd, oldStart + TOOL_RESULT_LIMIT)));
+    if (context.length > DIFF_CONTEXT_LINES) context.shift();
+    oldStart = oldEnd + 1;
+    newStart = newEnd + 1;
+    line++;
+  }
+  let oldEnd = oldLimit;
+  let newEnd = newLimit;
+  let suffixLines = 0;
+  while (oldEnd > oldStart && newEnd > newStart) {
+    const oldLineStart = oldText.lastIndexOf("\n", oldEnd - 1) + 1;
+    const newLineStart = newText.lastIndexOf("\n", newEnd - 1) + 1;
+    if (oldLineStart < oldStart || newLineStart < newStart || !sameLine(oldText, oldLineStart, oldEnd, newText, newLineStart, newEnd)) break;
+    oldEnd = oldLineStart > 0 ? oldLineStart - 1 : 0;
+    newEnd = newLineStart > 0 ? newLineStart - 1 : 0;
+    suffixLines++;
+  }
+  writer.line(`@@ line ${line - context.length} @@`);
+  for (const item of context) writer.line(item, " ");
+  writeLines(writer, oldText, oldStart, oldEnd, "-");
+  if (oldStart <= oldEnd && oldEnd === oldLimit && oldEnd > 0 && oldText[oldEnd - 1] === "\n" && suffixLines === 0) writer.line("", "-");
+  writeLines(writer, newText, newStart, newEnd, "+");
+  if (newStart <= newEnd && newEnd === newLimit && newEnd > 0 && newText[newEnd - 1] === "\n" && suffixLines === 0) writer.line("", "+");
+  let suffixStart = oldEnd < oldLimit ? oldEnd + 1 : oldEnd;
+  for (let index = 0; index < Math.min(suffixLines, DIFF_CONTEXT_LINES) && !writer.full; index++) {
+    const end = Math.min(lineEnd(oldText, suffixStart), oldLimit);
+    const contentEnd = end > suffixStart && oldText[end - 1] === "\r" ? end - 1 : end;
+    writer.line(oldText.slice(suffixStart, Math.min(contentEnd, suffixStart + TOOL_RESULT_LIMIT)), " ");
+    suffixStart = end + 1;
+  }
+  if (oldHasNewline !== newHasNewline) writer.line(newHasNewline ? FINAL_NEWLINE_ADDED : FINAL_NEWLINE_REMOVED);
+}
+
+export function formatToolResult(call: RenderedCall, status: ResultStatus): string {
+  const writer = createResultWriter();
+  const title = call.title || call.toolName;
+  const suffix = status === "failed" ? " (failed)" : status === "incomplete" ? " (stopped when the turn ended)" : "";
+  writer.line(title.slice(0, TOOL_RESULT_LIMIT + 1) + suffix);
+  return formatToolBody(writer, call, title);
+}
+
+function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string): string {
+  if (call.kind === "execute" && typeof call.rawInput === "object" && call.rawInput !== null && "command" in call.rawInput) {
+    const raw = call.rawInput.command;
+    let command = typeof raw === "string" ? raw : "";
+    if (Array.isArray(raw) && raw.every((value: unknown) => typeof value === "string")) {
+      for (const value of raw as string[]) {
+        if (command.length > TOOL_RESULT_LIMIT) break;
+        command += `${command ? " " : ""}${value.slice(0, TOOL_RESULT_LIMIT + 1 - command.length)}`;
+      }
+    }
+    if (command && !title.includes(command)) writer.line(command, "$ ");
+  }
+  for (const location of call.locations ?? []) {
+    if (writer.full) break;
+    const hasDiff = call.content?.some((content) => content.type === "diff" && content.path === location.path);
+    if (!hasDiff) writer.line(location.line === undefined ? location.path : `${location.path}:${location.line}`);
+  }
+  for (const content of call.content ?? []) {
+    if (writer.full) break;
+    if (content.type === "text") writer.line(content.text);
+  }
+  for (const diff of call.content ?? []) {
+    if (writer.full) break;
+    if (diff.type === "diff") writeDiff(writer, diff.path, diff.oldText, diff.newText);
+  }
+  return writer.result();
+}
+
+export interface Renderer {
+  push(update: AgentUpdate): LanguageModelV3StreamPart[];
+  end(): LanguageModelV3StreamPart[];
+}
+
+export function createRenderer(): Renderer {
+  const calls = new Map<string, { report: RenderedCall; settled: boolean }>();
+  let current: { type: "text" | "reasoning"; id: string } | undefined;
+  let textCount = 0;
+  let reasoningCount = 0;
+  const close = (): LanguageModelV3StreamPart[] => {
+    if (!current) return [];
+    const part: LanguageModelV3StreamPart = { type: current.type === "text" ? "text-end" : "reasoning-end", id: current.id };
+    current = undefined;
+    return [part];
+  };
+  const settle = (entry: { report: RenderedCall; settled: boolean }, status: ResultStatus): LanguageModelV3StreamPart[] => {
+    const call = entry.report;
+    const raw = call.rawInput ?? {};
+    const input = typeof raw === "object" && raw !== null && !Array.isArray(raw) && (Object.getPrototypeOf(raw) === Object.prototype || Object.getPrototypeOf(raw) === null) ? raw : { input: raw };
+    const parts: LanguageModelV3StreamPart[] = [...close(),
+      { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.stringify(input), providerExecuted: true },
+      { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, result: formatToolResult(call, status), isError: status !== "completed" }];
+    entry.settled = true;
+    return parts;
+  };
+  return {
+    push(update) {
+      if (update.kind === "message" || update.kind === "thought") {
+        const type = update.kind === "message" ? "text" : "reasoning";
+        const parts: LanguageModelV3StreamPart[] = [];
+        if (current?.type !== type) {
+          parts.push(...close());
+          const id = type === "text" ? `text-${++textCount}` : `reasoning-${++reasoningCount}`;
+          current = { type, id };
+          parts.push({ type: type === "text" ? "text-start" : "reasoning-start", id });
+        }
+        parts.push({ type: type === "text" ? "text-delta" : "reasoning-delta", id: current!.id, delta: update.text });
+        return parts;
+      }
+      const report = update.call;
+      let entry = calls.get(report.toolCallId);
+      if (!entry) {
+        entry = { report: { ...report, toolName: normalizeToolName(report) }, settled: false };
+        calls.set(report.toolCallId, entry);
+      } else if (!entry.settled) {
+        entry.report = { ...entry.report, ...report, toolName: entry.report.toolName };
+      }
+      if (entry.settled) return [];
+      return report.status === "completed" || report.status === "failed" ? settle(entry, report.status) : [];
+    },
+    end() {
+      const parts = close();
+      for (const entry of calls.values()) if (!entry.settled) parts.push(...settle(entry, "incomplete"));
+      return parts;
+    },
+  };
+}
+
+export function toFinishReason(stopReason: string): LanguageModelV3FinishReason {
+  const unified = stopReason === "end_turn" || stopReason === "permission_declined" ? "stop" : stopReason === "max_tokens" || stopReason === "max_turn_requests" ? "length" : stopReason === "refusal" ? "content-filter" : "other";
+  return { unified, raw: stopReason };
+}
+
+export function toUsage(turn: TurnResult): LanguageModelV3Usage {
+  const input = turn.contextTokens ?? 0;
+  const text = turn.usage?.output ?? 0;
+  const reasoning = turn.usage?.thought ?? 0;
+  return { inputTokens: { total: input, noCache: input, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: text + reasoning, text, reasoning } };
+}
+
+export function createLanguageModel(modelID: string, dependencies: Dependencies): LanguageModelV3 {
+  return {
+    specificationVersion: "v3", provider: PROVIDER_ID, modelId: modelID, supportedUrls: {},
+    async doGenerate() { throw new Error("Antigravity models only support streaming"); },
+    async doStream(options) {
+      const headers = options.headers ?? {};
+      const sessionID = headers[SESSION_HEADER];
+      // Side requests must never open an agent conversation.
+      if (headers[KIND_HEADER] !== "primary" || !sessionID) throw new Error(REFUSAL_MESSAGE);
+      const agent = headers[AGENT_HEADER];
+      if (!agent) throw new Error(MISSING_AGENT_MESSAGE);
+      const settings = options.providerOptions?.[PROVIDER_ID];
+      const token = settings?.[INPUT_OPTION];
+      const input = dependencies.takeInput(typeof token === "string" ? token : undefined, sessionID);
+      if (!input?.parts.length) {
+        const turn: TurnResult = { stopReason: "no_user_input", usage: undefined, contextTokens: undefined };
+        return { stream: new ReadableStream<LanguageModelV3StreamPart>({
+          start(controller) {
+            controller.enqueue({ type: "stream-start", warnings: [] });
+            controller.enqueue({ type: "text-start", id: "no-input-notice" });
+            controller.enqueue({ type: "text-delta", id: "no-input-notice", delta: NO_INPUT_NOTICE });
+            controller.enqueue({ type: "text-end", id: "no-input-notice" });
+            controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: turn.stopReason }, usage: toUsage(turn) });
+            controller.close();
+          },
+        }) };
+      }
+      const slug = typeof settings?.slug === "string" ? settings.slug : undefined;
+      const effort = typeof settings?.effort === "string" ? settings.effort : undefined;
+      const resolved = resolveSlug(dependencies.groups(), modelID, { ...(slug === undefined ? {} : { slug }), ...(effort === undefined ? {} : { effort }) }) ?? slug ?? modelID;
+      const abort = new AbortController();
+      const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
+      const renderer = createRenderer();
+      let cancelled = false;
+      let ended = false;
+      const stream = new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] });
+          const emit = (parts: LanguageModelV3StreamPart[]): void => { for (const part of parts) controller.enqueue(part); };
+          const fail = (error: unknown): void => {
+            if (cancelled || ended) return;
+            ended = true;
+            abort.abort();
+            controller.error(error);
+          };
+          const finish = (turn: TurnResult): void => {
+            if (cancelled || ended) return;
+            try {
+              emit(renderer.end());
+              controller.enqueue({ type: "finish", finishReason: toFinishReason(turn.stopReason), usage: toUsage(turn) });
+              ended = true;
+              controller.close();
+            } catch (error) {
+              fail(error);
+            }
+          };
+          const request = { sessionID, agent, slug: resolved, prompt: input.parts };
+          void Promise.resolve().then(() => dependencies.run(request, {
+            beforePrompt: () => dependencies.beforeSend(sessionID, input.messageIDs),
+            onConversation(state) {
+              if (!cancelled && !ended && state === "fresh" && hasEarlierTurns(options)) {
+                try {
+                  emit([{ type: "text-start", id: "fresh-notice" }, { type: "text-delta", id: "fresh-notice", delta: `${FRESH_NOTICE}\n\n` }, { type: "text-end", id: "fresh-notice" }]);
+                } catch (error) {
+                  fail(error);
+                }
+              }
+            },
+            onUpdate(update) {
+              if (cancelled || ended) return;
+              try {
+                emit(renderer.push(update));
+              } catch (error) {
+                fail(error);
+              }
+            },
+          }, signal)).then((turn) => {
+            finish(turn);
+          }, (error: unknown) => {
+            if (cancelled || ended) return;
+            try {
+              emit(renderer.end());
+              if (error instanceof TurnDeclined) {
+                emit([{ type: "text-start", id: "declined-notice" }, { type: "text-delta", id: "declined-notice", delta: DECLINED_NOTICE }, { type: "text-end", id: "declined-notice" }]);
+                finish({ stopReason: "permission_declined", usage: undefined, contextTokens: undefined });
+              } else {
+                fail(error);
+              }
+            } catch (renderError) {
+              fail(renderError);
+            }
+          });
+        },
+        cancel() { cancelled = true; abort.abort(); },
+      });
+      return { stream };
+    },
+  };
+}

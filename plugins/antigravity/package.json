@@ -1,0 +1,27 @@
+{
+  "name": "@openchamber-plugin/antigravity",
+  "version": "0.1.0",
+  "description": "Runs Google Antigravity models through the Antigravity CLI on this computer.",
+  "license": "MIT",
+  "type": "module",
+  "files": ["dist", "assets", "package.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.1" },
+    "contributes": {
+      "panel": { "id": "antigravity", "name": "Google Antigravity", "icon": "assets/antigravity.svg" },
+      "opencodePlugin": "dist/plugin",
+      "providerLogos": { "antigravity": "assets/antigravity.svg" }
+    }
+  },
+  "scripts": {
+    "build": "bun run ../../tooling/build.ts antigravity",
+    "package": "bun run ../../tooling/package.ts antigravity"
+  },
+  "devDependencies": {
+    "@agentclientprotocol/sdk": "1.6.0",
+    "@ai-sdk/provider": "3.0.8",
+    "@openchamber/sdk": "2.8.2",
+    "zod": "^4.3.6"
+  }
+}

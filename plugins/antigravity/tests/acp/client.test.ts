@@ -1,0 +1,266 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { startAgent } from "../../src/plugin/acp/client.js";
+import type { AgentUpdate } from "../../src/plugin/types.js";
+
+const binary = fileURLToPath(new URL("../fixtures/fake-agent.ts", import.meta.url));
+
+test("streams a turn through an ACP child", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, OPENCODE_SECRET: "secret", OPENCHAMBER_TOKEN: "secret" }, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) });
+  try {
+    const session = await agent.newSession(dir);
+    expect(session.models[0]).toEqual({ slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" });
+    await agent.setModel(session.sessionId, "gemini-4-neon-low");
+    const updates: AgentUpdate[] = [];
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[tool]" }], onUpdate: (update) => updates.push(update), signal: new AbortController().signal });
+    expect(updates.filter((update) => update.kind === "tool-call" || update.kind === "tool-call-update")).toHaveLength(3);
+    expect(updates.filter((update) => update.kind === "tool-call-update")[0]).toEqual({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "in_progress", rawInput: { path: "/repo/a" } } });
+    expect(updates.some((update) => update.kind === "thought")).toBe(true);
+    expect(result.contextTokens).toBe(1234);
+    expect(result.usage).toEqual({ output: 5, thought: 2 });
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.some((record: { method: string }) => record.method === "session/set_model")).toBe(true);
+    expect(records.find((record: { method: string }) => record.method === "initialize").params.clientInfo).toEqual({ name: "openchamber-antigravity", version: "test" });
+    const capabilities = records.find((record: { method: string }) => record.method === "initialize").params.clientCapabilities;
+    expect(capabilities.fs).toEqual({ readTextFile: false, writeTextFile: false });
+    expect(capabilities.terminal).toBe(false);
+    expect(records[0].params.argv).toEqual(["acp"]);
+    expect(records[0].params.envNames.filter((name: string) => /^(OPENCODE_|OPENCHAMBER_)/i.test(name))).toEqual([]);
+  } finally {
+    await agent.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifies an unresolved binary", async () => {
+  await expect(startAgent({ binary: undefined, cwd: tmpdir(), env: {}, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) })).rejects.toMatchObject({ reason: "not-found" });
+  await expect(startAgent({ binary: "/path/that/does/not/exist", cwd: tmpdir(), env: {}, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) })).rejects.toMatchObject({ reason: "not-found" });
+  await expect(startAgent({ binary: "./agy", cwd: tmpdir(), env: {}, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) })).rejects.toMatchObject({ reason: "not-found" });
+});
+
+const shortTimeout = 50;
+const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const cancelledPermission = async () => ({ outcome: { outcome: "cancelled" as const } });
+
+test.skipIf(process.platform === "win32")("times out initialization and terminates the child", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const started = startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "silent-init" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: shortTimeout });
+  try {
+    const outcome = await Promise.race([started.catch((error: unknown) => error), wait(500).then(() => "hung")]);
+    expect(outcome).toMatchObject({ reason: "unresponsive" });
+    const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally {
+    try {
+      const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+      process.kill(-pid, "SIGKILL");
+    } catch { /* Already exited. */ }
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("reaps a child that exits during initialization", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  try {
+    await expect(startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "exit-init" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: 500 })).rejects.toMatchObject({ reason: "exited" });
+    const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("terminates the child after an initialization auth error", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  try {
+    await expect(startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "auth-init" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: 500 })).rejects.toMatchObject({ reason: "auth-required" });
+    const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("closing a connection releases a pending prompt and is idempotent", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  const session = await agent.newSession(tmpdir());
+  let received!: () => void;
+  const first = new Promise<void>((resolve) => { received = resolve; });
+  const prompt = agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[ignore-cancel]" }], signal: new AbortController().signal, onUpdate: received });
+  const failure = prompt.catch((error: unknown) => error);
+  await first;
+  await Promise.all([agent.close(), agent.close()]);
+  expect(await failure).toMatchObject({ reason: "exited" });
+});
+
+test("bounds session creation without killing the child", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "silent-new" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: shortTimeout });
+  try {
+    const outcome = await Promise.race([agent.newSession(tmpdir()).catch((error: unknown) => error), wait(500).then(() => "hung")]);
+    expect(outcome).toMatchObject({ reason: "unresponsive" });
+  } finally { await agent.close(); }
+});
+
+test.skipIf(process.platform === "win32")("closed waits for teardown when stdout closes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "close-stdout" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const result = await Promise.race([agent.closed.then(() => "closed"), wait(500).then(() => "hung")]);
+    expect(result).toBe("closed");
+    const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+    expect(() => process.kill(pid, 0)).toThrow();
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("closing a session rejects its pending prompt and ignores late updates", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    const updates: AgentUpdate[] = [];
+    let received!: () => void;
+    const first = new Promise<void>((resolve) => { received = resolve; });
+    const pending = agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[ignore-cancel]" }], signal: new AbortController().signal, onUpdate: (update) => { updates.push(update); received(); } }).catch((error: unknown) => error);
+    await first;
+    await agent.closeSession(session.sessionId);
+    const result = await Promise.race([pending, wait(500).then(() => "hung")]);
+    expect(result).toMatchObject({ reason: "other", message: "The Antigravity conversation was closed." });
+    expect(updates).toHaveLength(1);
+  } finally { await agent.close(); }
+});
+
+test("malformed updates never expose their payload to console", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  const output: unknown[][] = [];
+  const original = [console.log, console.warn, console.error] as const;
+  console.log = console.warn = console.error = (...args: unknown[]) => { output.push(args); };
+  try {
+    const session = await agent.newSession(tmpdir());
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[bad-update]" }], signal: new AbortController().signal, onUpdate: () => {} });
+    expect(JSON.stringify(output)).not.toContain("SECRET-PAYLOAD");
+    expect(JSON.stringify(output)).not.toContain("987654321");
+  } finally {
+    [console.log, console.warn, console.error] = original;
+    await agent.close();
+  }
+});
+
+test("withdrawn permissions abort their handler and ignore a late answer", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  let captured: AbortSignal | undefined;
+  let finish!: (response: { outcome: { outcome: "selected"; optionId: string } }) => void;
+  const permission = async (_request: unknown, signal: AbortSignal) => {
+    captured = signal;
+    return await new Promise<{ outcome: { outcome: "selected"; optionId: string } }>((resolve) => { finish = resolve; });
+  };
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log }, clientVersion: "test", permission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    const updates: AgentUpdate[] = [];
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[permission-withdraw]" }], signal: new AbortController().signal, onUpdate: (update) => updates.push(update) });
+    expect(result.stopReason).toBe("end_turn");
+    expect(captured?.aborted).toBe(true);
+    expect(updates).toContainEqual({ kind: "message", text: "permission: withdrawn" });
+    finish({ outcome: { outcome: "selected", optionId: "allow_once" } });
+    await wait(20);
+    expect(updates.filter((update) => update.kind === "message" && update.text === "permission: withdrawn")).toHaveLength(1);
+    const entries = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(entries.filter((entry: { method: string }) => entry.method === "permission-response").map((entry: { params: unknown }) => entry.params)).toEqual([{ outcome: "cancelled" }]);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("connection death aborts a pending permission handler", async () => {
+  let captured: AbortSignal | undefined;
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: async (_request, signal) => {
+    captured = signal;
+    return await new Promise<never>(() => {});
+  } });
+  try {
+    const session = await agent.newSession(tmpdir());
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[permission-then-die]" }], signal: new AbortController().signal, onUpdate: () => {} })).rejects.toMatchObject({ reason: "exited" });
+    await agent.closed;
+    expect(captured?.aborted).toBe(true);
+  } finally { await agent.close(); }
+});
+
+test("drops non-finite and nonnumeric update values", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    const updates: AgentUpdate[] = [];
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[bad-number]" }], signal: new AbortController().signal, onUpdate: (update) => updates.push(update) });
+    expect(result.contextTokens).toBeUndefined();
+    expect(updates).toContainEqual({ kind: "tool-call-update", call: { toolCallId: "bad-line", locations: [{ path: "/x" }] } });
+    const badUsage = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[bad-usage]" }], signal: new AbortController().signal, onUpdate: () => {} });
+    expect(badUsage.usage).toBeUndefined();
+  } finally { await agent.close(); }
+});
+
+test("cancels a slow prompt and waits for its answer", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log }, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) });
+  try {
+    const session = await agent.newSession(dir);
+    const controller = new AbortController();
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[slow]" }], signal: controller.signal, onUpdate: () => controller.abort() });
+    expect(result.stopReason).toBe("cancelled");
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.filter((record: { method: string }) => record.method === "session/cancel")).toHaveLength(1);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("detects an agent dying during a prompt", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) });
+  const session = await agent.newSession(tmpdir());
+  try {
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[die]" }], signal: new AbortController().signal, onUpdate: () => {} })).rejects.toMatchObject({ reason: "exited" });
+    await agent.closed;
+  } finally { await agent.close(); }
+});
+
+test("preserves images, diffs, permission answers and resumed sessions", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const options = { binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_STATE: join(dir, "state") }, clientVersion: "test", permission: async () => ({ outcome: { outcome: "selected" as const, optionId: "allow_once" } }) };
+  const first = await startAgent(options);
+  const session = await first.newSession(dir);
+  const updates: AgentUpdate[] = [];
+  try {
+    await first.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[edit] [permission:execute]" }, { kind: "image", data: "aGk=", mimeType: "image/png" }], signal: new AbortController().signal, onUpdate: (update) => updates.push(update) });
+    expect(updates).toContainEqual({ kind: "message", text: "permission: allow_once" });
+    expect(updates).toContainEqual({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "completed", content: [{ type: "diff", path: "/repo/a", oldText: "old", newText: "new" }] } });
+    expect(updates.some((update) => update.kind === "tool-call" && update.call.locations?.[0]?.line === 2)).toBe(true);
+  } finally { await first.close(); }
+  const second = await startAgent(options);
+  try {
+    expect((await second.resumeSession(session.sessionId, dir)).models).toEqual(session.models);
+    await expect(second.resumeSession("missing", dir)).rejects.toBeDefined();
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.find((record: { method: string }) => record.method === "session/prompt").params.prompt[1]).toEqual({ type: "image", data: "aGk=", mimeType: "image/png" });
+  } finally { await second.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test.skipIf(process.platform === "win32")("close terminates the agent and its grandchild", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log }, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) });
+  let grandchild: number | undefined;
+  try {
+    const session = await agent.newSession(dir);
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[spawn-child]" }], signal: new AbortController().signal, onUpdate: (update) => {
+      if (update.kind === "message" && update.text.startsWith("child: ")) grandchild = Number(update.text.slice(7));
+    } });
+    expect(grandchild).toBeDefined();
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    const agentPid: number = records[0].params.pid;
+    await agent.close();
+    expect(() => process.kill(agentPid, 0)).toThrow();
+    expect(() => process.kill(grandchild!, 0)).toThrow();
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+}, 5000);
