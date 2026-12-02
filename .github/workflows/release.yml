@@ -28,6 +28,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
         run: |
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*'
           if [ "$SOURCE_SHA" != "$(git rev-parse origin/main)" ]; then
             echo 'any=false' >> "$GITHUB_OUTPUT"
             echo 'plugins=[]' >> "$GITHUB_OUTPUT"

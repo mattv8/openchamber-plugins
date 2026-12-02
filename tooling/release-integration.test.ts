@@ -1,12 +1,44 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { planRelease } from './release-planner.js';
+import { planRelease, refinePlan } from './release-planner.js';
 import { pluginById } from './plugins.js';
 
 const graph = pluginById('git-graph');
 const anti = pluginById('antigravity');
+
+test('refines a real release against the distribution branch', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'release-compare-'));
+  const packageRoot = await mkdtemp(resolve(tmpdir(), 'release-package-'));
+  const git = (args: string[]) => {
+    const result = Bun.spawnSync(['git', ...args], { cwd: root, stdout: 'pipe', stderr: 'pipe' });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    return result.stdout.toString();
+  };
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Release fixture']);
+    git(['config', 'user.email', 'release@example.test']);
+    await writeFile(resolve(root, 'package.json'), '{"version":"0.1.0"}');
+    await writeFile(resolve(root, 'index.js'), 'published');
+    git(['add', '.']);
+    git(['commit', '-m', 'release']);
+    git(['tag', 'git-graph/v0.1.0']);
+    git(['update-ref', 'refs/remotes/origin/git-graph', 'HEAD']);
+    await cp(resolve(root, 'package.json'), resolve(packageRoot, 'package.json'));
+    await cp(resolve(root, 'index.js'), resolve(packageRoot, 'index.js'));
+    await mkdir(resolve(root, 'tooling'));
+    await writeFile(resolve(root, 'tooling/change.ts'), 'changed');
+    git(['add', '.']);
+    git(['commit', '-m', 'tooling change']);
+    const plan = planRelease(graph, git(['rev-parse', 'HEAD']).trim(), git, '0.1.0');
+    const dependencies = { git, buildPackage: async () => packageRoot };
+    expect(await refinePlan(graph, plan, dependencies)).toMatchObject({ shouldRelease: false, reason: 'package unchanged since git-graph/v0.1.0' });
+    await writeFile(resolve(packageRoot, 'index.js'), 'changed');
+    expect(await refinePlan(graph, plan, dependencies)).toMatchObject({ shouldRelease: true, reason: 'release-relevant changes' });
+  } finally { await rm(root, { recursive: true, force: true }); await rm(packageRoot, { recursive: true, force: true }); }
+});
 
 test('release planning follows real git history, tags, and renamed build inputs', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'release-history-'));
