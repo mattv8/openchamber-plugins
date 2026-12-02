@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/acp/failure.js";
 import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
 import type { ModelInfo } from "../src/plugin/host.js";
+import { DEFAULT_CONTEXT_WINDOW } from "../src/plugin/context-window.js";
 import { AGENT_HEADER, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
 import { createPlugin, type PluginRuntime } from "../src/plugin/setup.js";
 import { DeliveryNotRecorded, type AgentModel } from "../src/plugin/types.js";
@@ -56,7 +57,7 @@ const CARBON: AgentModel = { slug: "gemini-pro-orchestrator", name: "Orchestrato
 const CACHE: readonly AgentModel[] = [NEON_HIGH, NEON_LOW, CARBON];
 const CACHE_STORED = CACHE.map((model) => ({ slug: model.slug, name: model.name }));
 const NEON_GROUP: ModelGroup = { id: "gemini-4-neon", name: "Gemini 4 Neon", variants: [] };
-const NEON_MODEL: ModelInfo = toModelInfo(NEON_GROUP);
+const NEON_MODEL: ModelInfo = toModelInfo(NEON_GROUP, DEFAULT_CONTEXT_WINDOW);
 const MODEL_REF = { id: "gemini-4-neon", providerID: PROVIDER_ID };
 
 let dir: string;
@@ -644,7 +645,8 @@ test("a tool turn reports one provider-executed tool call and its result", async
   const parts = await runTurn(model, await submit(fake, "[tool] open the file"), userPrompt("[tool] open the file"));
   const calls = partsOfType(parts, "tool-call");
   expect(calls).toHaveLength(1);
-  expect(calls[0]).toMatchObject({ toolName: "read_file", providerExecuted: true });
+  expect(calls[0]).toMatchObject({ toolName: "antigravity_read", providerExecuted: true });
+  expect(JSON.parse(calls[0]!.input)).toEqual({ summary: "/repo/a:2", tool: "read_file", arguments: { path: "/repo/a" } });
   const results = partsOfType(parts, "tool-result");
   expect(results).toHaveLength(1);
   expect(typeof results[0]?.result).toBe("string");

@@ -5,8 +5,6 @@ export const PROVIDER_ID = "antigravity";
 export const PROVIDER_NAME = "Google Antigravity";
 export const SDK_PACKAGE = "@openchamber-plugin/antigravity";
 export const PROVIDER_PACKAGE = `aisdk:${SDK_PACKAGE}`;
-// OpenCode compacts near the declared window but cannot shrink the agent's context, so keep that window out of reach.
-export const CONTEXT_LIMIT = 1_000_000_000;
 export const OUTPUT_LIMIT = 65_536;
 
 export interface ModelVariant { readonly id: string; readonly slug: string; readonly name: string }
@@ -40,14 +38,14 @@ export function groupModels(models: readonly AgentModel[]): ModelGroup[] {
   return groups;
 }
 
-export function toModelInfo(group: ModelGroup): ModelInfo {
+export function toModelInfo(group: ModelGroup, window: number): ModelInfo {
   const only = group.variants.length === 1 ? group.variants[0] : undefined;
   return {
     id: group.id, modelID: group.id, providerID: PROVIDER_ID, name: only?.name ?? group.name,
     capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
     variants: only ? [] : group.variants.map((variant) => ({ id: variant.id, settings: { effort: variant.id, slug: variant.slug } })),
     time: { released: 0 }, cost: [], status: "active", enabled: true,
-    limit: { context: CONTEXT_LIMIT, output: OUTPUT_LIMIT },
+    limit: { context: window, output: OUTPUT_LIMIT },
   };
 }
 

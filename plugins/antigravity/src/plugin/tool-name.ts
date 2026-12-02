@@ -1,12 +1,9 @@
-import type { ToolCallReport } from "./types.js";
+export const TOOL_NAMES = [
+  "antigravity_read", "antigravity_edit", "antigravity_delete", "antigravity_move", "antigravity_search",
+  "antigravity_execute", "antigravity_think", "antigravity_fetch", "antigravity_switch_mode", "antigravity_other",
+] as const;
 
-const TOOL_NAME_LIMIT = 128;
-const FALLBACK_TOOL_NAME = "tool";
-
-export function normalizeToolName(report: Pick<ToolCallReport, "name" | "kind">): string {
-  const name = (report.name ?? report.kind ?? FALLBACK_TOOL_NAME)
-    .replace(/[^A-Za-z0-9_.:-]+/g, "_")
-    .replace(/^_+|_+$/g, "")
-    .slice(0, TOOL_NAME_LIMIT);
-  return name || FALLBACK_TOOL_NAME;
+export function toolNameForKind(kind: string | undefined): string {
+  const name = `antigravity_${kind}`;
+  return TOOL_NAMES.find((item) => item === name) ?? "antigravity_other";
 }

@@ -44,9 +44,23 @@ Enterprise mode refuses ZIP installs. Installing a local folder requires `allowL
 
 Models come from your account. Effort levels are variants ordered from minimal to max. If you choose no level, a turn uses High when the model offers it. Models with one level show it in the name.
 
+## Context size
+
+Each model declares the context window the CLI reports for it. Until a model's first turn, it declares 1,000,000 tokens.
+
+OpenChamber's context reading follows the fill the CLI reports. It stops at about three quarters of the smallest window any Antigravity model declares. Above that, OpenCode would compact the session, which replaces its history with a local summary and cannot shrink the CLI's own context.
+
+- When the CLI reports no fill for a turn, the reading keeps the last value. With no value yet, it stays near 0%.
+- After OpenCode restarts, the reading starts again from the next fill the CLI reports.
+- A turn that fails or is stopped is not measured. OpenCode estimates its text on top of the last reading, so a long failed turn near the cap can still trigger one local compaction.
+- A `compaction.buffer` setting above 20% of the window, or a `limit.context` override for the model in your OpenCode config, can do the same.
+- A reading stored before a model's window was learned is not lowered afterwards. If a model later reports a much smaller window than the others, a session that was near the cap can be compacted once when it switches to that model.
+
 ## How a turn works
 
 The CLI runs on your computer with its own tools, system prompt and conversation. It receives the messages you submitted since the agent's last reply, in order, including text and images. Usually that is one message. Several messages queued before a turn starts are sent together. A slash command is sent as the text OpenCode expands it to.
+
+The CLI's tool calls show as Read, Edit, Delete, Move, Search, Shell, Think, Fetch, Switch Mode and Tool rows, with the file path or command beside the label. A path inside the project is shown relative to it. OpenChamber's header above the rows counts each call as a command.
 
 Earlier messages from before you switched to Antigravity do not reach the CLI. The chat says so once. OpenCode's fork and revert do not reach it. A message sent during a turn does not change that turn; it is delivered with the next request. OpenChamber's own agent tools are unavailable during an Antigravity turn.
 

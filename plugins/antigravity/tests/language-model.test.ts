@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider";
+import { join } from "node:path";
 import { AGENT_HEADER, createLanguageModel as createModel, createRenderer, formatToolResult, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, MISSING_AGENT_MESSAGE, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER, toFinishReason, toUsage } from "../src/plugin/language-model.js";
 import type { Dependencies } from "../src/plugin/language-model.js";
 import { DeliveryNotRecorded, TurnDeclined } from "../src/plugin/types.js";
@@ -21,7 +22,7 @@ test("renders a tool once and closes text around it", () => {
     ...renderer.push({ kind: "message", text: "after" }), ...renderer.end(),
   ];
   expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(1);
-  expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "read", providerExecuted: true });
+  expect(parts.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "antigravity_read", providerExecuted: true, input: JSON.stringify({ summary: "Read", tool: "changed" }) });
   expect(parts.filter((part) => part.type === "text-start").map((part) => part.id)).toEqual(["text-1", "text-2"]);
   expect(formatToolResult({ toolCallId: "x", toolName: "read", locations: [{ path: "a", line: 2 }], content: [{ type: "diff", path: "a", oldText: "old", newText: "new" }] }, "failed")).toBe("read (failed)\n--- a\n@@ line 1 @@\n-old\n+new");
   expect(formatToolResult({ toolCallId: "x", toolName: "read", title: "x".repeat(21000) }, "completed").length).toBe(20000);
@@ -65,6 +66,7 @@ test("missing or empty submitted input returns a notice without running", async 
     const model = createLanguageModel("model", {
       groups: () => { throw new Error("groups must not be read"); },
       takeInput: (token) => { tokens.push(token); return value; },
+      carriedContextTokens: () => 42,
       run: async () => { runs++; return turn; },
     });
     const headers: Record<string, string> = { [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" };
@@ -81,7 +83,7 @@ test("missing or empty submitted input returns a notice without running", async 
     expect(runs).toBe(0);
     expect(parts.map((part) => part.type)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "finish"]);
     expect(parts[2]).toMatchObject({ type: "text-delta", delta: NO_INPUT_NOTICE });
-    expect(parts[4]).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "no_user_input" }, usage: toUsage({ stopReason: "no_user_input", usage: undefined, contextTokens: undefined }) });
+    expect(parts[4]).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "no_user_input" }, usage: toUsage({ stopReason: "no_user_input", usage: undefined, contextTokens: 42 }) });
   }
 });
 
@@ -212,6 +214,35 @@ test("reasoning, failure and incomplete tools close correctly", () => {
   expect(renderer.end().find((part) => part.type === "tool-result")).toMatchObject({ isError: true, result: "read (stopped when the turn ended)" });
 });
 
+test("settled tool inputs carry one-line summaries and original details", () => {
+  const input = (call: import("../src/plugin/types.js").ToolCallReport, directory = "/project") => {
+    const parts = createRenderer(directory).push({ kind: "tool-call", call: { ...call, status: "completed" } });
+    const part = parts.find((value) => value.type === "tool-call");
+    if (!part || part.type !== "tool-call") throw new Error("Missing tool call");
+    return JSON.parse(part.input);
+  };
+  const base = { toolCallId: "x" };
+  expect(input({ ...base, kind: "execute", name: "run", rawInput: { command: "echo\n  hello" } })).toEqual({ summary: "echo hello", tool: "run", arguments: { command: "echo\n  hello" } });
+  expect(input({ ...base, kind: "execute", rawInput: { command: ["echo", "hello"] } })).toEqual({ summary: "echo hello", arguments: { command: ["echo", "hello"] } });
+  expect(input({ ...base, kind: "read", locations: [{ path: "/project/src/a", line: 7 }] })).toEqual({ summary: `${join("src", "a")}:7` });
+  expect(input({ ...base, kind: "edit", locations: [{ path: "/project-other/a" }] })).toEqual({ summary: "/project-other/a" });
+  expect(input({ ...base, kind: "search", title: "Find it" })).toEqual({ summary: "Find it" });
+  expect(input({ ...base, name: "cli" })).toEqual({ summary: "cli", tool: "cli" });
+  expect(input(base)).toEqual({ summary: "" });
+  for (const [kind, title] of [["think", " Thinking "], ["think", "Thinking…"], ["think", "Thinking..."], ["switch_mode", "Switching Mode"], ["other", "TOOL"], ["other", "other"]] as const) {
+    expect(input({ ...base, kind, title })).toEqual({ summary: "" });
+  }
+  expect(input({ ...base, kind: "execute", title: "Run it", rawInput: { command: " \n\t " } })).toEqual({ summary: "Run it", arguments: { command: " \n\t " } });
+  expect(input({ ...base, kind: "execute", rawInput: { command: "echo a\\\n  b" } })).toEqual({ summary: "echo a b", arguments: { command: "echo a\\\n  b" } });
+  expect(input({ ...base, kind: "execute", rawInput: { command: "echo a\u2028b" } })).toEqual({ summary: "echo a b", arguments: { command: "echo a\u2028b" } });
+  expect(input({ ...base, kind: "execute", rawInput: { command: " ".repeat(100_000) } }).summary.length).toBeLessThanOrEqual(500);
+  expect(input({ ...base, title: "x".repeat(501) }).summary).toBe("x".repeat(500));
+  const renderer = createRenderer();
+  renderer.push({ kind: "tool-call", call: { ...base, name: "file" } });
+  const settled = renderer.push({ kind: "tool-call-update", call: { ...base, kind: "read", locations: [{ path: "/project/a" }], status: "completed" } });
+  expect(settled.find((part) => part.type === "tool-call")).toMatchObject({ toolName: "antigravity_read", input: JSON.stringify({ summary: "/project/a", tool: "file" }) });
+});
+
 test("fresh conversation notice requires earlier history", async () => {
   for (const [state, history, expected] of [["fresh", true, true], ["fresh", false, false], ["resumed", true, false], ["continued", true, false]] as const) {
     const model = createLanguageModel("m", { groups: () => [], run: async (_request, observer) => { observer.onConversation(state); observer.onUpdate({ kind: "message", text: "answer" }); return turn; } });
@@ -292,8 +323,18 @@ test("tool results use compact diff, commands and bounded output", () => {
   expect(formatToolResult({ toolCallId: "x", toolName: "read", content: [{ type: "text", text: "x".repeat(5_000_000) }] }, "completed").length).toBeLessThanOrEqual(20000);
 });
 
+test("tool results show paths relative to the directory and fall back to the CLI tool name", () => {
+  const inside = join("/project", "src", "a");
+  const changed = join("/project", "src", "b");
+  const call = { toolCallId: "x", toolName: "edit", locations: [{ path: inside, line: 7 }], content: [{ type: "diff" as const, path: changed, oldText: "a", newText: "b" }] };
+  expect(formatToolResult(call, "completed", "/project")).toBe(`edit\n${join("src", "a")}:7\n--- ${join("src", "b")}\n@@ line 1 @@\n-a\n+b`);
+  expect(formatToolResult({ toolCallId: "x", toolName: "edit", content: [{ type: "diff", path: changed, oldText: null, newText: "new" }] }, "completed", "/project")).toBe(`edit\nCreated ${join("src", "b")}\nnew`);
+  expect(formatToolResult({ toolCallId: "x", toolName: "edit", content: [{ type: "diff", path: "/project-other/a", oldText: null, newText: "new" }] }, "completed", "/project")).toBe("edit\nCreated /project-other/a\nnew");
+  expect(formatToolResult({ toolCallId: "x", toolName: "antigravity_read", name: "read_file", title: "" }, "completed")).toBe("read_file");
+});
+
 test("declined permission finishes quietly", async () => {
-  const model = createLanguageModel("m", { groups: () => [], run: async () => { throw new TurnDeclined(); } });
+  const model = createLanguageModel("m", { groups: () => [], carriedContextTokens: () => 42, run: async () => { throw new TurnDeclined(); } });
   const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
   const reader = stream.getReader();
   const parts = [];
@@ -303,7 +344,7 @@ test("declined permission finishes quietly", async () => {
     parts.push(item.value);
   }
   expect(parts).toContainEqual({ type: "text-delta", id: "declined-notice", delta: "_Stopped because a permission request was declined._" });
-  expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "permission_declined" } });
+  expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "permission_declined" }, usage: { inputTokens: { total: 42 } } });
 });
 
 test("a renderer exception errors the stream during update and finalization", async () => {

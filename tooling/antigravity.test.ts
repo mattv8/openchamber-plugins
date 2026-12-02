@@ -8,11 +8,27 @@ test('the release manifest declares the provider contributions', async () => {
   const manifest = antigravityManifest();
   await expect(assertAntigravityManifest(manifest)).resolves.toBeUndefined();
   expect(manifest.description).toBe('Runs Google Antigravity models through the Antigravity CLI on this computer.');
-  expect(manifest.openchamber.contributes).toEqual({
+  expect(manifest.openchamber.contributes).toMatchObject({
     panel: { id: 'antigravity', name: 'Google Antigravity', icon: 'assets/antigravity.svg' },
     opencodePlugin: 'dist/plugin',
     providerLogos: { antigravity: 'assets/antigravity.svg' },
   });
+});
+
+test('the release manifest rejects missing and extra tool matches', async () => {
+  const manifest = antigravityManifest();
+  const tools = manifest.openchamber.contributes.tools;
+  manifest.openchamber.contributes.tools = tools.slice(1);
+  await expect(assertAntigravityManifest(manifest)).rejects.toThrow();
+  manifest.openchamber.contributes.tools = [...tools, { ...tools[0]!, match: 'antigravity_extra' }];
+  await expect(assertAntigravityManifest(manifest)).rejects.toThrow();
+});
+
+test('the release manifest rejects a duplicated tool match', async () => {
+  const manifest = antigravityManifest();
+  const tools = manifest.openchamber.contributes.tools;
+  manifest.openchamber.contributes.tools = [...tools, { ...tools[0]! }];
+  await expect(assertAntigravityManifest(manifest)).rejects.toThrow();
 });
 
 test('the plugin bundle imports only node builtins', () => {
@@ -46,6 +62,8 @@ test('importing the tooling module does not load the plugin SDK', async () => {
   try {
     await mkdir(resolve(root, 'tooling'));
     await copyFile(resolve(import.meta.dir, 'antigravity.ts'), resolve(root, 'tooling/antigravity.ts'));
+    await mkdir(resolve(root, 'plugins/antigravity/src/plugin'), { recursive: true });
+    await copyFile(resolve(import.meta.dir, '../plugins/antigravity/src/plugin/tool-name.ts'), resolve(root, 'plugins/antigravity/src/plugin/tool-name.ts'));
     const result = Bun.spawnSync([process.execPath, '-e', `await import(${JSON.stringify(resolve(root, 'tooling/antigravity.ts'))})`], { cwd: root });
     expect(result.exitCode).toBe(0);
   } finally {
