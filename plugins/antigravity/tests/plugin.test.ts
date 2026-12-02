@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/acp/failure.js";
+import { AUTH_REQUIRED_HINT, EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/acp/failure.js";
 import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
 import type { ModelInfo } from "../src/plugin/host.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../src/plugin/context-window.js";
@@ -38,6 +38,7 @@ interface StartOptions {
   /** The fixture's failure mode, passed as FAKE_AGY_MODE. */
   readonly agentMode?: string;
   readonly discoveryDelaysMs?: readonly number[];
+  readonly existingConnection?: boolean;
 }
 interface Started { readonly fake: FakeContext; readonly logPath: string; readonly warnings: string[]; readonly cleanup: Cleanup | undefined }
 
@@ -64,6 +65,7 @@ let dir: string;
 let cleanups: Cleanup[];
 
 beforeEach(async () => {
+  Reflect.deleteProperty(globalThis, Symbol.for("openchamber.antigravity.provider-connection"));
   dir = await mkdtemp(join(tmpdir(), "antigravity-plugin-"));
   cleanups = [];
 });
@@ -109,6 +111,7 @@ async function start(options: StartOptions = {}): Promise<Started> {
     ...(options.failGetKey === undefined ? {} : { failGetKey: options.failGetKey }),
     seed: seedFor(options),
   });
+  if (options.existingConnection) fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
   const result = await createPlugin(runtimeFor(options, logPath, statePath, warnings)).setup(fake.context);
   const cleanup = typeof result === "function" ? result : undefined;
   if (cleanup) {
@@ -308,6 +311,54 @@ test("offers cached models grouped into one model with effort variants", async (
   expect(added?.models[0]?.name).toBe("Gemini 4 Neon");
   expect(added?.models[0]?.variants.map((variant) => variant.id)).toEqual(["low", "high"]);
   expect(added?.models[1]?.variants).toEqual([]);
+});
+
+test("cached models connect the provider after the catalog is built", async () => {
+  const { fake } = await start({ cache: CACHE });
+  await waitFor(() => fake.integration.connections.length === 1, "cached models to connect");
+  expect(fake.integration.methods).toHaveLength(1);
+});
+
+test("cleanup prevents a pending provider lookup from connecting", async () => {
+  const { fake, cleanup } = await start({ cache: CACHE, catalog: false });
+  let release = (): void => {};
+  let entered = (): void => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  fake.integration.holdActive(held, entered);
+  fake.runTransform();
+  await started;
+  await cleanup?.();
+  release();
+  await idle();
+  expect(fake.integration.connectCalls).toHaveLength(0);
+});
+
+test("discovered models connect the provider", async () => {
+  const { fake } = await start();
+  await waitFor(() => fake.integration.connections.length === 1, "discovered models to connect");
+});
+
+test("an authentication failure during a turn reports sign-in needed", async () => {
+  const { fake } = await start({ cache: CACHE, agentMode: "auth-init" });
+  await waitFor(() => fake.integration.connections.length === 1, "cached models to connect");
+  const model = await openModel(fake);
+  await expect(runTurn(model, await submit(fake, "hello"), userPrompt("hello"))).rejects.toThrow(AUTH_REQUIRED_HINT);
+  await waitFor(() => fake.integration.statusCalls.length > 0, "the authentication status");
+  expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: AUTH_REQUIRED_HINT });
+});
+
+test("an authentication failure during discovery reports sign-in needed", async () => {
+  const { fake } = await start({ existingConnection: true, agentMode: "auth-init" });
+  await waitFor(() => fake.integration.statusCalls.length > 0, "the discovery authentication status");
+  expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: AUTH_REQUIRED_HINT });
+});
+
+test("a foreign provider gets no integration or connection", async () => {
+  const { fake } = await start({ cache: CACHE, foreignProvider: true });
+  await idle();
+  expect(fake.integration.methods).toEqual([]);
+  expect(fake.integration.connections).toEqual([]);
 });
 
 test("leaves another plugin's antigravity provider and its hooks untouched", async () => {
@@ -690,19 +741,33 @@ test("deleting a session closes its agent conversation and forgets it", async ()
 
 test("cleanup disposes every registration once and is safe to call twice", async () => {
   const { fake, cleanup } = await start({ cache: CACHE });
-  expect(fake.registrations).toHaveLength(9);
+  expect(fake.registrations).toHaveLength(10);
   await cleanup?.();
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
   await cleanup?.();
-  expect(fake.disposed).toHaveLength(9);
+  expect(fake.disposed).toHaveLength(10);
 });
 
 test("a registration that fails during setup disposes the earlier ones and rejects setup", async () => {
   const fake = createFakeContext({ directory: dir, rejectRegistration: "session:retry" });
   const plugin = createPlugin(runtimeFor({}, join(dir, "agent.log"), join(dir, "sessions.json"), []));
   await expect(plugin.setup(fake.context)).rejects.toThrow("The session:retry registration failed");
-  expect(fake.registrations).toHaveLength(8);
+  expect(fake.registrations).toHaveLength(9);
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
+});
+
+test("failed setup closes the provider connection before disposing registrations", async () => {
+  const fake = createFakeContext({
+    directory: dir,
+    seed: { models: CACHE_STORED },
+    rejectRegistration: "session:retry",
+    onDispose: (name) => { if (name === "integration") fake.runTransform(); },
+  });
+  const plugin = createPlugin(runtimeFor({}, join(dir, "agent.log"), join(dir, "sessions.json"), []));
+  await expect(plugin.setup(fake.context)).rejects.toThrow("The session:retry registration failed");
+  await idle();
+  expect(fake.integration.reloadCalls).toBe(0);
+  expect(fake.integration.connectCalls).toHaveLength(0);
 });
 
 test.skipIf(process.platform === "win32")("cleanup stops the agent process started by discovery", async () => {
