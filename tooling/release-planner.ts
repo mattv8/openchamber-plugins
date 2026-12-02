@@ -1,6 +1,7 @@
 import { appendFileSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { pluginById, plugins, tagPrefix, type PluginRelease } from './plugins.js';
+import { artifactDirectory, pluginById, plugins, tagPrefix, type PluginRelease } from './plugins.js';
+import { packagedFiles, publishedFiles, publishedVersion, samePackage } from './package-diff.js';
 import { compareVersions, isVersion, nextPatch } from './version.js';
 export { nextPatch } from './version.js';
 
@@ -41,6 +42,27 @@ export const planRelease = (plugin: PluginRelease, source: string, git: Git, flo
   const candidate = nextPatch(previousTag.slice(prefix.length));
   return { shouldRelease: true, version: compareVersions(floor, candidate) > 0 ? floor : candidate, previousTag, reason: 'release-relevant changes' };
 };
+export type RefineDependencies = { git: Git; buildPackage: (plugin: PluginRelease, version: string) => Promise<string> };
+export const refinePlan = async (plugin: PluginRelease, plan: ReleasePlan, dependencies: RefineDependencies, floor = sourceVersion(plugin)): Promise<ReleasePlan> => {
+  if (!plan.shouldRelease || plan.reason !== 'release-relevant changes' || !plan.previousTag) return plan;
+  const previousVersion = plan.previousTag.slice(tagPrefix(plugin).length);
+  if (plan.version !== nextPatch(previousVersion) || compareVersions(floor, previousVersion) > 0) return plan;
+  const files = publishedFiles(plugin, dependencies.git);
+  if (!files || publishedVersion(plugin, dependencies.git) !== previousVersion) {
+    return { ...plan, reason: 'release-relevant changes (no published package to compare)' };
+  }
+  const directory = await dependencies.buildPackage(plugin, previousVersion);
+  return samePackage(await packagedFiles(directory), files) ? { ...plan, shouldRelease: false, reason: `package unchanged since ${plan.previousTag}` } : plan;
+};
+export const refinePluginPlan = async (plugin: PluginRelease, plan: ReleasePlan, dependencies: RefineDependencies, floor?: string): Promise<ReleasePlan> => {
+  try {
+    return await refinePlan(plugin, plan, dependencies, floor);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`${plugin.id}: package comparison failed: ${message}`);
+    return { ...plan, reason: 'release-relevant changes (package comparison failed)' };
+  }
+};
 export const matrixOutput = (plans: readonly { plugin: PluginRelease; plan: ReleasePlan }[]): string => {
   const entries = plans.filter(({ plan }) => plan.shouldRelease).map(({ plugin, plan }) => ({
     plugin: plugin.id, release_version: plan.version,
@@ -65,7 +87,15 @@ if (import.meta.main) {
     output = allPluginsOutput();
     console.log(output.trimEnd());
   } else if (argument === '--matrix') {
-    const plans = plugins.map((plugin) => ({ plugin, plan: planRelease(plugin, source!, git) }));
+    const buildPackage = async (plugin: PluginRelease, version: string): Promise<string> => {
+      for (const script of ['build', 'package']) {
+        const result = Bun.spawnSync([process.execPath, `tooling/${script}.ts`, plugin.id], { cwd: resolve(import.meta.dir, '..'), env: { ...process.env, RELEASE_VERSION: version }, stdout: 'pipe', stderr: 'pipe' });
+        if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      }
+      return resolve(import.meta.dir, '..', artifactDirectory(plugin), 'package');
+    };
+    const plans = [];
+    for (const plugin of plugins) plans.push({ plugin, plan: await refinePluginPlan(plugin, planRelease(plugin, source!, git), { git, buildPackage }) });
     for (const { plugin, plan } of plans) console.log(JSON.stringify({ plugin: plugin.id, ...plan }));
     output = matrixOutput(plans);
   } else {
