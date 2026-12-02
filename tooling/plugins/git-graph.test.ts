@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { parseManifestJson } from '@openchamber/sdk/schemas';
-import { assertAssetBudget, assertNoUnresolvedPanelImports, releaseManifest, releaseVersion, validateReleaseTree } from './release.js';
+import { assertAssetBudget, assertNoUnresolvedPanelImports, releaseManifest, releaseVersion, validateReleaseTree } from './git-graph.js';
 
 describe('Git Graph release validation', () => {
   test('emits the official v2 manifest with panel metadata, status section, and service entries only', () => {

@@ -1,8 +1,8 @@
-name: Build and test isolated host
-
+name: Build plugin
 on:
   workflow_call:
     inputs:
+      plugin: { required: true, type: string }
       source_sha: { required: true, type: string }
       release_version: { required: false, type: string, default: '' }
     outputs:
@@ -10,64 +10,57 @@ on:
         value: ${{ jobs.build.outputs.plugin_sha256 }}
   workflow_dispatch:
     inputs:
-      source_sha: { description: Commit to test, required: false, type: string, default: '' }
+      plugin: { description: Plugin id, required: true, type: string }
+      source_sha: { description: Commit to test; it must contain this pipeline, required: false, type: string, default: '' }
       release_version: { description: Release version override, required: false, type: string, default: '' }
-
 permissions: { contents: read }
-
 jobs:
   build:
     runs-on: ubuntu-latest
     outputs:
       plugin_sha256: ${{ steps.provenance.outputs.plugin_sha256 }}
+      host_test: ${{ steps.provenance.outputs.host_test }}
+    env:
+      PLUGIN: ${{ inputs.plugin }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with: { bun-version: 1.4.2 }
-      - run: bun install --frozen-lockfile
-      - run: bun test
-      - run: bun run check
-      - run: bunx playwright install --with-deps chromium
-      - run: bun run test:browser
-      - run: bun run build -- git-graph
+      - uses: ./.github/actions/setup
+      - run: bun run build -- "$PLUGIN"
         env:
           RELEASE_VERSION: ${{ inputs.release_version }}
-      - run: bun run package -- git-graph
+      - run: bun run package -- "$PLUGIN"
         env:
           RELEASE_VERSION: ${{ inputs.release_version }}
       - run: bun run validate
-        env:
-          RELEASE_VERSION: ${{ inputs.release_version }}
+      - run: bun run tooling/smoke.ts "$PLUGIN"
       - id: provenance
         env:
           SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           WORKFLOW_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          plugin_version="$(jq -r '.version' artifacts/git-graph/package/package.json)"
-          cd artifacts/git-graph
-          sha256sum git-graph.zip > git-graph.zip.sha256
-          plugin_sha256="$(cut -d' ' -f1 git-graph.zip.sha256)"
-          jq -n --arg sourceSHA "$SOURCE_SHA" --arg pluginVersion "$plugin_version" --arg hostSHA "e302062e3be0686986594fddabdafd8a97c129e5" --arg workflowURL "$WORKFLOW_URL" --arg pluginSHA256 "$plugin_sha256" '{sourceSHA: $sourceSHA, pluginVersion: $pluginVersion, hostSHA: $hostSHA, workflowURL: $workflowURL, archive: {name: "git-graph.zip", sha256: $pluginSHA256}}' > provenance.json
-          printf 'plugin_sha256=%s\n' "$plugin_sha256" >> "$GITHUB_OUTPUT"
+        run: bun run tooling/provenance.ts "$PLUGIN"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with: { name: git-graph-packed-plugin, path: artifacts/git-graph/, if-no-files-found: error }
+        with:
+          name: ${{ inputs.plugin }}-packed-plugin
+          path: artifacts/${{ inputs.plugin }}/
+          if-no-files-found: error
 
   test-host:
     needs: build
+    if: needs.build.outputs.host_test == 'stock'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ inputs.source_sha || github.sha }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with: { bun-version: 1.4.2 }
-      - run: bun install --frozen-lockfile
+      - uses: ./.github/actions/setup
       - run: bunx playwright install --with-deps chromium
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with: { name: git-graph-packed-plugin, path: artifacts/git-graph }
+        with:
+          name: ${{ inputs.plugin }}-packed-plugin
+          path: artifacts/${{ inputs.plugin }}
       - name: Check out allowlisted v2 host source only
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with: { repository: openchamber/openchamber, ref: e302062e3be0686986594fddabdafd8a97c129e5, path: .cache/stock-host, persist-credentials: false }
@@ -93,6 +86,6 @@ jobs:
       - name: Run verified host test
         env:
           OPENCHAMBER_HOST_SOURCE: ${{ github.workspace }}/.cache/stock-host
-          OPENCHAMBER_PLUGIN_ZIP: ${{ github.workspace }}/artifacts/git-graph/git-graph.zip
+          OPENCHAMBER_PLUGIN_ZIP: ${{ github.workspace }}/artifacts/${{ inputs.plugin }}/${{ inputs.plugin }}.zip
           OPENCHAMBER_TEST_OPENCODE_BINARY: ${{ github.workspace }}/.cache/opencode-cli/opencode
         run: bun run test:app:stock

@@ -3,13 +3,9 @@ import { cp, lstat, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { assertPublication, type Run } from './publisher.js';
-import { isVersion, tagPrefix } from './release-planner.js';
-import { validateReleaseTree } from './release.js';
+import { compareVersions, isVersion } from './version.js';
+import { archiveName, distributionBranch, distributionMarker, pluginById, releaseAssets, tagPrefix, type PluginRelease } from './plugins.js';
 
-const branch = 'git-graph';
-const marker = '<!-- openchamber-git-graph-distribution -->';
-const packageName = '@openchamber-plugin/git-graph';
-const requiredAssets = ['git-graph.zip', 'git-graph.zip.sha256', 'provenance.json'];
 const credentialArgs = ['-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential'];
 
 type Asset = { name: string; size: number };
@@ -17,6 +13,7 @@ type ReleaseView = { isDraft: boolean; targetCommitish: string; assets: Asset[] 
 type ExistingPackage = { name?: unknown; version?: unknown };
 
 export type GitDistributionOptions = {
+  plugin: PluginRelease;
   version: string;
   sourceSHA: string;
   repo: string;
@@ -42,12 +39,6 @@ const defaultGhRun: Run = (command, args) => {
   return { exitCode: result.exitCode, stdout: output(result.stdout), stderr: output(result.stderr) };
 };
 
-const compareVersions = (left: string, right: string): number => {
-  const leftParts = left.split('.').map(Number);
-  const rightParts = right.split('.').map(Number);
-  return leftParts.reduce((comparison, part, index) => comparison || part - rightParts[index]!, 0);
-};
-
 const releaseView = (text: string): ReleaseView => {
   const value: unknown = JSON.parse(text);
   if (!value || typeof value !== 'object') throw new Error('Invalid GitHub release response');
@@ -62,12 +53,12 @@ const releaseView = (text: string): ReleaseView => {
   return { isDraft: record.isDraft, targetCommitish: record.targetCommitish, assets };
 };
 
-export const assertPublishedRelease = (run: Run, version: string, sourceSHA: string, repo: string): void => {
-  const tag = `${tagPrefix}${version}`;
+export const assertPublishedRelease = (plugin: PluginRelease, run: Run, version: string, sourceSHA: string, repo: string): void => {
+  const tag = `${tagPrefix(plugin)}${version}`;
   const result = run('gh', ['release', 'view', tag, '--repo', repo, '--json', 'isDraft,targetCommitish,assets']);
   if (result.exitCode !== 0) throw new Error(result.stderr || 'Unable to query release');
   const release = releaseView(result.stdout);
-  if (release.isDraft || release.targetCommitish !== sourceSHA || !requiredAssets.every((name) => release.assets.some((asset) => asset.name === name && asset.size > 0))) {
+  if (release.isDraft || release.targetCommitish !== sourceSHA || !releaseAssets(plugin).every((name) => release.assets.some((asset) => asset.name === name && asset.size > 0))) {
     throw new Error('Release is not published with the expected source and assets');
   }
 };
@@ -90,15 +81,15 @@ const assertRegularTree = async (directory: string): Promise<void> => {
   }
 };
 
-const extractRelease = async (zip: string, directory: string): Promise<void> => {
+const extractRelease = async (plugin: PluginRelease, zip: string, directory: string): Promise<void> => {
   const result = Bun.spawnSync(['unzip', '-qq', zip, '-d', directory], { stdout: 'pipe', stderr: 'pipe' });
   if (result.exitCode !== 0) throw new Error('Cannot extract release ZIP');
   await assertRegularTree(directory);
-  await validateReleaseTree(directory);
+  await plugin.validateTree(directory);
 };
 
-const downloadPublishedAssets = async (run: Run, version: string, repo: string, directory: string): Promise<void> => {
-  const result = run('gh', ['release', 'download', `${tagPrefix}${version}`, '--repo', repo, '--dir', directory, '--pattern', 'git-graph.zip', '--pattern', 'git-graph.zip.sha256', '--pattern', 'provenance.json']);
+const downloadPublishedAssets = async (plugin: PluginRelease, run: Run, version: string, repo: string, directory: string): Promise<void> => {
+  const result = run('gh', ['release', 'download', `${tagPrefix(plugin)}${version}`, '--repo', repo, '--dir', directory, ...releaseAssets(plugin).flatMap((asset) => ['--pattern', asset])]);
   if (result.exitCode !== 0) throw new Error(result.stderr || 'Unable to download published release assets');
 };
 
@@ -106,15 +97,16 @@ const archiveDigest = async (path: string): Promise<string> => createHash('sha25
 
 const trailer = (message: string, name: string, length: number): string | undefined => message.match(new RegExp(`^${name}: ([a-f0-9]{${length}})$`, 'm'))?.[1];
 
-const validateExistingBranch = (directory: string, version: string, sourceSHA: string, candidateTree: string): boolean => {
+const validateExistingBranch = (plugin: PluginRelease, directory: string, version: string, sourceSHA: string, candidateTree: string): boolean => {
+  const branch = distributionBranch(plugin);
   const commit = requireGit(directory, ['show', '-s', '--format=%B', `origin/${branch}`]);
-  if (!commit.includes(marker)) throw new Error('Existing distribution branch is not managed');
+  if (!commit.includes(distributionMarker(plugin))) throw new Error('Existing distribution branch is not managed');
   const existingSource = trailer(commit, 'Source-SHA', 40);
   const existingArchive = trailer(commit, 'Archive-SHA256', 64);
   if (!existingSource || !existingArchive) throw new Error('Existing distribution branch lacks provenance');
   const packageText = requireGit(directory, ['show', `origin/${branch}:package.json`]);
   const pkg = JSON.parse(packageText) as ExistingPackage;
-  if (pkg.name !== packageName || typeof pkg.version !== 'string' || !isVersion(pkg.version)) throw new Error('Existing distribution branch has an invalid package');
+  if (pkg.name !== plugin.packageName || typeof pkg.version !== 'string' || !isVersion(pkg.version)) throw new Error('Existing distribution branch has an invalid package');
   const versionComparison = compareVersions(pkg.version, version);
   if (versionComparison > 0) throw new Error('Refusing to replace a newer distribution version');
   const existingTree = requireGit(directory, ['rev-parse', `origin/${branch}^{tree}`]);
@@ -138,18 +130,20 @@ const remoteUrl = (repo: string, override: string | undefined): string => {
 export const publishGitDistribution = async (options: GitDistributionOptions): Promise<'published' | 'noop'> => {
   if (!isVersion(options.version) || !/^[a-f0-9]{40}$/.test(options.sourceSHA)) throw new Error('Invalid release version or source SHA');
   const runGh = options.runGh ?? defaultGhRun;
-  assertPublishedRelease(runGh, options.version, options.sourceSHA, options.repo);
-  const root = await mkdtemp(resolve(tmpdir(), 'git-graph-distribution-'));
+  const plugin = options.plugin;
+  const branch = distributionBranch(plugin);
+  assertPublishedRelease(plugin, runGh, options.version, options.sourceSHA, options.repo);
+  const root = await mkdtemp(resolve(tmpdir(), `${plugin.id}-distribution-`));
   try {
     const published = resolve(root, 'published');
     const extracted = resolve(root, 'release');
     const repository = resolve(root, 'repository');
     await mkdir(published);
-    await downloadPublishedAssets(runGh, options.version, options.repo, published);
-    const zip = resolve(published, 'git-graph.zip');
+    await downloadPublishedAssets(plugin, runGh, options.version, options.repo, published);
+    const zip = resolve(published, archiveName(plugin));
     validateZipEntries(zip);
-    await assertPublication(published, options.version, options.sourceSHA);
-    await extractRelease(zip, extracted);
+    await assertPublication(plugin, published, options.version, options.sourceSHA);
+    await extractRelease(plugin, zip, extracted);
     requireGit(root, ['init', repository]);
     requireGit(repository, ['remote', 'add', 'origin', remoteUrl(options.repo, options.remote)]);
     requireGit(repository, ['fetch', 'origin', 'refs/heads/main:refs/remotes/origin/main'], true);
@@ -160,10 +154,10 @@ export const publishGitDistribution = async (options: GitDistributionOptions): P
     await copyReleaseTree(extracted, repository);
     requireGit(repository, ['-c', 'core.autocrlf=false', '-c', 'core.attributesFile=/dev/null', 'add', '--all', '--force']);
     const candidateTree = requireGit(repository, ['write-tree']);
-    if (branchExists && validateExistingBranch(repository, options.version, options.sourceSHA, candidateTree)) return 'noop';
+    if (branchExists && validateExistingBranch(plugin, repository, options.version, options.sourceSHA, candidateTree)) return 'noop';
     const digest = await archiveDigest(zip);
     const parent = branchExists ? [`-p`, `origin/${branch}`] : [];
-    const commit = requireGit(repository, ['-c', 'user.name=OpenChamber Release Bot', '-c', 'user.email=release-bot@openchamber.dev', 'commit-tree', candidateTree, ...parent, '-m', `Publish Git Graph v${options.version}`, '-m', `${marker}\n\nSource-SHA: ${options.sourceSHA}\nArchive-SHA256: ${digest}`]);
+    const commit = requireGit(repository, ['-c', 'user.name=OpenChamber Release Bot', '-c', 'user.email=release-bot@openchamber.dev', 'commit-tree', candidateTree, ...parent, '-m', `Publish ${plugin.displayName} v${options.version}`, '-m', `${distributionMarker(plugin)}\n\nSource-SHA: ${options.sourceSHA}\nArchive-SHA256: ${digest}`]);
     requireGit(repository, ['update-ref', `refs/heads/${branch}`, commit]);
     requireGit(repository, ['push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`], true);
     return 'published';
@@ -175,5 +169,5 @@ export const publishGitDistribution = async (options: GitDistributionOptions): P
 if (import.meta.main) {
   const repo = process.env.GH_REPO ?? '';
   if (!repo) throw new Error('GH_REPO is required');
-  await publishGitDistribution({ version: process.env.RELEASE_VERSION ?? '', sourceSHA: process.env.SOURCE_SHA ?? '', repo });
+  await publishGitDistribution({ plugin: pluginById(process.env.PLUGIN ?? ''), version: process.env.RELEASE_VERSION ?? '', sourceSHA: process.env.SOURCE_SHA ?? '', repo });
 }

@@ -22,16 +22,17 @@ The extension has been tested against a scripted stand-in for the CLI inside Ope
 
 ## Install
 
-From the repository root, build and package the extension:
+In **Settings → Extensions → Add extension**, paste this Git URL and choose **Add**:
 
-```sh
-bun run build -- antigravity
-bun run package -- antigravity
+```text
+https://github.com/mattv8/openchamber-plugins.git#antigravity
 ```
 
-In **Settings → Extensions → Add extension**, drop `artifacts/antigravity/antigravity.zip` on the **Folder, ZIP, or URL** field or pick it with the archive button next to it. You can also paste the full path of that ZIP or of the packaged folder at `artifacts/antigravity/package`. Choose **Allow and enable** to let it add a plugin to OpenCode.
+Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode. OpenChamber checks that branch for updates and shows **Update available** on the extension's card.
 
-Enterprise mode refuses ZIP installs. Installing a local folder requires `allowLocalExtensions` in the enterprise policy file. Git installation is not available yet.
+Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`. A ZIP install does not update.
+
+In enterprise mode, the extension installs only from a repository your administrator listed.
 
 ## First run
 
@@ -105,4 +106,4 @@ Remove the extension in **Settings → Extensions**. The CLI stays installed and
 
 ## Development
 
-From the repository root, run `bun run build -- antigravity`, `bun run package -- antigravity`, and `bun test tooling`.
+Building, testing and releasing are covered in [DEVELOPMENT.md](../../DEVELOPMENT.md).

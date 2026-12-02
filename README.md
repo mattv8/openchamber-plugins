@@ -9,7 +9,7 @@ Extensions for [OpenChamber](https://openchamber.dev), the web and desktop inter
 | Plugin | What it adds | Paste into **Add extension** | Needs |
 | --- | --- | --- | --- |
 | [Git Graph](#git-graph) | A commit graph in the Work Status panel, with hover cards, changed files and a commit menu | `https://github.com/mattv8/openchamber-plugins.git#git-graph` | OpenChamber 2.1.1 or later, `git` |
-| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer | Build it first, then add `artifacts/antigravity/antigravity.zip` ([steps](#build-and-add-it)) | OpenChamber 2.8.1 or later, the Antigravity CLI, [Bun](https://bun.sh) and `zip` to build |
+| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer | `https://github.com/mattv8/openchamber-plugins.git#antigravity` | OpenChamber 2.8.1 or later, the Antigravity CLI |
 
 ## Add a plugin
 
@@ -84,23 +84,20 @@ Google Antigravity's models appear in OpenChamber's model picker. Each reply com
 
 1. [Install the Antigravity CLI](https://antigravity.google/docs/getting-started/).
 2. Run `agy` in a terminal once and sign in.
-3. Install [Bun](https://bun.sh), `git` and `zip` to build the plugin. There is no published download yet.
 
 Sign in before you add the plugin. It reads the model list when it loads, so if you sign in later, restart OpenChamber.
 
-### Build and add it
+### Install
 
-Run these in a terminal:
+Paste this into **Add extension**. It installs the latest release and keeps update checks:
 
-```sh
-git clone https://github.com/mattv8/openchamber-plugins.git
-cd openchamber-plugins
-bun install
-bun run build -- antigravity
-bun run package -- antigravity
+```text
+https://github.com/mattv8/openchamber-plugins.git#antigravity
 ```
 
-The last command writes `artifacts/antigravity/antigravity.zip`. In **Settings → Extensions → Add extension**, drop the ZIP on the **Folder, ZIP, or URL** field or pick it with the archive button next to it. If OpenChamber runs on the same computer, you can also paste the ZIP's full path. Allow it to add a plugin to OpenCode.
+Keep `#antigravity` at the end. Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`, for a fixed copy without update checks.
+
+OpenChamber then asks you to allow it to add a plugin to OpenCode.
 
 <img src=".github/screenshots/install-allow-antigravity.png" width="472" alt="Allow Google Antigravity: add a plugin to OpenCode">
 
@@ -134,7 +131,7 @@ Open **Settings → Extensions**, choose the plugin's card, and choose **Remove*
 
 ## Troubleshooting
 
-- **"package.json is invalid."** The Git URL is missing `#git-graph`.
+- **"package.json is invalid."** The Git URL is missing `#git-graph` or `#antigravity` at the end.
 - **No Git section in Work Status.** Open a session in a project. The section is hidden when no project is open.
 - **No GitHub names or avatars on hover cards.** Run `gh auth login` on the computer that runs OpenChamber, or check that the repository is public.
 - **Google Antigravity is not in the model picker.** Run `agy` in a terminal and fix what it reports, then restart OpenChamber. The [plugin's troubleshooting list](plugins/antigravity/README.md#troubleshooting) explains each error message.

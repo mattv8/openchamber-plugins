@@ -1,10 +1,28 @@
-name: Verify plugin
+name: Verify plugins
 on:
   pull_request:
 permissions: { contents: read }
 jobs:
-  verify:
-    uses: ./.github/workflows/build-test-host.yml
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      plugins: ${{ steps.plan.outputs.plugins }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: ./.github/actions/setup
+      - id: plan
+        run: bun run tooling/release-planner.ts --all
+  checks:
+    uses: ./.github/workflows/checks.yml
     with:
       source_sha: ${{ github.sha }}
-    permissions: { contents: read }
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.plugins) }}
+    uses: ./.github/workflows/build-plugin.yml
+    with:
+      plugin: ${{ matrix.plugin }}
+      source_sha: ${{ github.sha }}
