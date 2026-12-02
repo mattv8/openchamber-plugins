@@ -11,13 +11,15 @@
  */
 import { AgentSideConnection, ndJsonStream, RequestError } from "@agentclientprotocol/sdk";
 import type { Agent, PromptRequest, SessionUpdate, ToolKind } from "@agentclientprotocol/sdk";
-import { appendFileSync, closeSync, fstatSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, createWriteStream, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
 
 const logPath = process.env.FAKE_AGY_LOG;
 const statePath = process.env.FAKE_AGY_STATE;
+// Bun duplicates fd 1 when process.stdout is used. Own fd 1 directly in the EOF test.
+const stdout = process.env.FAKE_AGY_MODE === "close-stdout" ? createWriteStream("", { fd: 1 }) : process.stdout;
 function log(method: string, params: unknown): void {
   if (logPath) appendFileSync(logPath, `${JSON.stringify({ method, params })}\n`);
 }
@@ -125,20 +127,15 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (process.env.FAKE_AGY_MODE === "silent-init") return await new Promise<never>(() => {});
       if (process.env.FAKE_AGY_MODE === "exit-init") process.exit(1);
       if (process.env.FAKE_AGY_MODE === "auth-init") throw RequestError.authRequired();
-      if (process.env.FAKE_AGY_MODE === "close-stdout") setTimeout(() => {
-        const stdout = fstatSync(1);
-        process.stdout.destroy();
-        closeSync(1);
-        try {
-          const duplicate = fstatSync(4);
-          if (duplicate.dev === stdout.dev && duplicate.ino === stdout.ino) closeSync(4);
-        } catch { /* Bun may not duplicate stdout. */ }
-      }, 30);
       return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {} } } };
     },
     authenticate: (params) => { log("authenticate", params); return {}; },
     newSession: async (params) => {
       log("session/new", params);
+      if (process.env.FAKE_AGY_MODE === "close-stdout") {
+        stdout.end();
+        return await new Promise<never>(() => {});
+      }
       if (process.env.FAKE_AGY_MODE === "silent-new") return await new Promise<never>(() => {});
       const sessionId = randomUUID();
       sessions.add(sessionId);
@@ -175,4 +172,4 @@ function byteStream(stream: Readable): ReadableStream<Uint8Array> {
   });
 }
 
-new AgentSideConnection(agent, ndJsonStream(Writable.toWeb(process.stdout) as WritableStream<Uint8Array>, byteStream(process.stdin)));
+new AgentSideConnection(agent, ndJsonStream(Writable.toWeb(stdout) as WritableStream<Uint8Array>, byteStream(process.stdin)));
