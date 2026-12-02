@@ -104,6 +104,3 @@ If a control request to the CLI gets no answer within 30 seconds, the plugin sto
 
 Remove the extension in **Settings → Extensions**. The CLI stays installed and signed in.
 
-## Development
-
-Building, testing and releasing are covered in [DEVELOPMENT.md](../../DEVELOPMENT.md).

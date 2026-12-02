@@ -136,6 +136,3 @@ Open **Settings → Extensions**, choose the plugin's card, and choose **Remove*
 - **No GitHub names or avatars on hover cards.** Run `gh auth login` on the computer that runs OpenChamber, or check that the repository is public.
 - **Google Antigravity is not in the model picker.** Run `agy` in a terminal and fix what it reports, then restart OpenChamber. The [plugin's troubleshooting list](plugins/antigravity/README.md#troubleshooting) explains each error message.
 
-## Build from source
-
-[DEVELOPMENT.md](DEVELOPMENT.md) covers building, testing and releasing the plugins.

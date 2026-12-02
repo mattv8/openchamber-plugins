@@ -1,12 +1,6 @@
 # Git Graph plugin
 
-An installable Work Status Git graph for OpenChamber, restoring the compact graph, header controls and commit hover card from PR #3008. The original native combined workspace awaits additional host hooks.
-
-The browser panel never invokes Git directly. It calls the plugin-owned loopback service using the versioned schemas exported from `src/shared/protocol.ts`. The service must validate every request, serialize writes per common Git directory, and reconcile a timed-out mutation before retrying it.
-
-`bun run build -- git-graph` creates the panel IIFE, status-section HTML, CSS, Node service, and release manifest. `bun run package -- git-graph` produces `artifacts/git-graph/git-graph.zip` and `SHA256SUMS`.
-
-The release package root has a real `package.json` with an official v2 manifest. It requires OpenChamber `>=2.1.1` and contributes only a Git status section. It adds no rail panel or standalone page.
+A graph of your project's commits and branches in OpenChamber's Work Status panel, with hover cards, changed files and a commit menu. It needs OpenChamber 2.1.1 or later and `git`. It adds one section to Work Status, with no rail panel and no page.
 
 ## Install
 
@@ -26,15 +20,12 @@ Allow the Git service and GitHub avatar origin on the extension's settings card.
 
 - **Range and Refresh** sit in the section header. Manual mode lists branches to include in the body.
 - **Hover** a commit to see its author, message, change counts and refs in a card beside the graph. The card offers Copy SHA, Open diff and, for GitHub remotes, Open on GitHub.
-- **Click** a commit to list its changed files. A file opens the whole commit in OpenChamber's Diff view; per-file tabs need a host hook that does not exist yet.
+- **Click** a commit to list its changed files. A file opens the whole commit in OpenChamber's Diff view.
 - **Right-click** a commit, or press Shift+F10, for checkout, branch, tag, cherry-pick, revert, merge, rebase and reset. Each action shows the current branch and uncommitted changes before it runs. If the card closes while Git is running, the section reports the outcome when it can and never repeats the operation.
 
-Graph colors follow the theme's syntax colors, matching the original. Range choices are saved per repository on this device.
+Graph colors follow the theme's syntax colors. Range choices are saved per repository on this device.
 
 For GitHub remotes, hover cards look up the commit author through the GitHub CLI (`gh`) using its existing login. If the CLI is missing or unauthenticated, the service tries GitHub's public API, which cannot read private repositories and has a lower rate limit. The plugin saves usernames and small avatar images on the OpenChamber server for 24 hours per author email, including confirmed “no linked account” results. The cache survives restarts and holds up to 100 authors within a 1 MiB budget; older entries may expire sooner when it fills. Failed profile lookups retry after a minute. Unavailable authors and failed images keep the initials fallback. The plugin never reads or displays the CLI's token. Local commit messages, statistics and changed files remain available independently of GitHub.
 
 Extensions are supported in OpenChamber web and desktop. VS Code and mobile do not load this plugin.
 
-## SDK input
-
-The plugin uses the published `@openchamber/sdk@2.1.1` package: `setHeight`, `openCommit`, status-section header controls, device-scoped storage, syntax theme tokens and anchored popovers.
