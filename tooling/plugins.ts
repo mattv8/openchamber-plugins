@@ -9,7 +9,7 @@ export interface PluginRelease {
   readonly packageName: string;
   readonly sourceDirectory: string;
   readonly releasePaths: readonly string[];
-  readonly hostTest?: 'stock';
+  readonly hostTest?: string;
   readonly latest: boolean;
   build(): Promise<void>;
   package(): Promise<string>;
@@ -34,7 +34,7 @@ export const plugins: readonly PluginRelease[] = [
   },
   {
     id: 'antigravity', displayName: 'Google Antigravity', packageName: '@openchamber-plugin/antigravity',
-    sourceDirectory: 'plugins/antigravity', releasePaths: [], latest: false,
+    sourceDirectory: 'plugins/antigravity', releasePaths: [], hostTest: 'stock-current', latest: false,
     build: buildAntigravity, package: packageAntigravity, manifest: antigravityManifest,
     validate: validateAntigravity, validateTree: validateAntigravityTree,
     async smoke(root: string): Promise<void> {

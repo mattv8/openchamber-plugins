@@ -3,5 +3,10 @@
     "repository": "openchamber/openchamber",
     "version": "2.1.1",
     "revision": "e302062e3be0686986594fddabdafd8a97c129e5"
+  },
+  "stock-current": {
+    "repository": "openchamber/openchamber",
+    "version": "2.8.2",
+    "revision": "c7e4188ede936d9cdee877dff73fd837e25161e0"
   }
 }
