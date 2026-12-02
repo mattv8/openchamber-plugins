@@ -34,7 +34,11 @@ function locations() {
   const first = createFakeContext({ directory: "/first", sharedConnections, sharedStorage });
   const second = createFakeContext({ directory: "/second", sharedConnections, sharedStorage });
   const make = (fake: typeof first) => createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, connectDeadlineMs: 20 });
-  return { first, second, make };
+  const restart = () => {
+    Reflect.deleteProperty(globalThis, Symbol.for("openchamber.antigravity.provider-connection"));
+    return createFakeContext({ directory: "/restart", sharedConnections, sharedStorage });
+  };
+  return { first, second, make, restart };
 }
 
 test("registers the external method when ownership is gained", async () => {
@@ -228,17 +232,17 @@ test("failed storage and active reads withdraw their integration", async () => {
   expect(activeFailure.warnings).toHaveLength(1);
 });
 
-test("failed flag writes warn once and do not create another account", async () => {
+test("failed flag writes prevent auto-connection and withdraw the integration", async () => {
   const { fake, warnings, make } = setup();
   fake.failWrites("providerConnected");
   const connection = make();
   await connection.register();
   await connection.signedIn();
-  fake.integration.removeConnections();
   await connection.signedIn();
   expect(fake.integration.connections).toHaveLength(0);
-  expect(fake.integration.connectCalls).toHaveLength(1);
-  expect(warnings).toHaveLength(1);
+  expect(fake.integration.connectCalls).toHaveLength(0);
+  expect(warnings.filter((message) => message.includes("save the Antigravity provider connection"))).toHaveLength(1);
+  expect(fake.integration.gated()).toBe(false);
 });
 
 test("a rejected status is logged once and leaves the connection available", async () => {
@@ -368,8 +372,74 @@ test("a rejected status clear is retried on the next model list", async () => {
   expect(warnings).toHaveLength(1);
 });
 
-test("a failed connection flag write is retried while the connection exists", async () => {
+test("a rejected clear retries without another model list", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
+  fake.integration.hideActiveStatus(true);
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [20] });
+  await connection.register();
+  await connection.signInNeeded("Sign in");
+  fake.integration.failStatus(true);
+  await connection.signedIn();
+  fake.integration.failStatus(false);
+  await waitUntil(() => fake.integration.connections[0]?.status === undefined);
+  expect(fake.integration.statusAttempts).toHaveLength(3);
+  connection.close();
+});
+
+test("clear retries stop after the configured delays, then models can clear it", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
+  const warnings: string[] = [];
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: (message) => { warnings.push(message); }, isOwned: () => true, clearRetryDelaysMs: [5, 5] });
+  await connection.register();
+  await connection.signInNeeded("Sign in");
+  fake.integration.failStatus(true);
+  await connection.signedIn();
+  await waitUntil(() => fake.integration.statusAttempts.length === 4);
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  expect(fake.integration.statusAttempts).toHaveLength(4);
+  expect(warnings).toHaveLength(1);
+  fake.integration.failStatus(false);
+  await connection.signedIn();
+  expect(fake.integration.connections[0]?.status).toBeUndefined();
+  connection.close();
+});
+
+test("a new auth report cancels a pending clear retry", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [30] });
+  await connection.register();
+  await connection.signInNeeded("First");
+  fake.integration.failStatus(true);
+  await connection.signedIn();
+  fake.integration.failStatus(false);
+  await connection.signInNeeded("New");
+  await new Promise((resolve) => { setTimeout(resolve, 50); });
+  expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: "New" });
+  expect(fake.integration.statusAttempts).toHaveLength(3);
+  connection.close();
+});
+
+test("closing cancels a pending clear retry", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [20] });
+  await connection.register();
+  await connection.signInNeeded("Sign in");
+  fake.integration.failStatus(true);
+  await connection.signedIn();
+  connection.close();
+  fake.integration.failStatus(false);
+  await new Promise((resolve) => { setTimeout(resolve, 40); });
+  expect(fake.integration.statusAttempts).toHaveLength(2);
+  expect(fake.integration.connections[0]?.status?.status).toBe("needs_auth");
+});
+
+test("a failed flag write for an observed connection is retried", async () => {
   const { fake, make } = setup();
+  fake.integration.seedConnection({ type: "credential", id: "existing", label: "Existing", method: "external" });
   fake.failWrites("providerConnected");
   const connection = make();
   await connection.register();
@@ -379,7 +449,258 @@ test("a failed connection flag write is retried while the connection exists", as
   fake.failWrites(undefined);
   await connection.signedIn();
   await waitUntil(() => fake.storage.get("providerConnected") === true);
-  expect(fake.integration.connectCalls).toHaveLength(1);
+  expect(fake.integration.connectCalls).toHaveLength(0);
+});
+
+test("an observed connection retries recording true without another model list", async () => {
+  const { first, make, restart } = locations();
+  first.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  first.failWrites("providerConnected");
+  const connection = createProviderConnection({ integration: first.context.integration, storage: first.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [20] });
+  await connection.register();
+  await connection.signedIn();
+  first.failWrites(undefined);
+  await waitUntil(() => first.storage.get("providerConnected") === true);
+  first.integration.removeConnections();
+  connection.close();
+  const fresh = restart();
+  const after = make(fresh);
+  await after.register();
+  await after.signedIn();
+  expect(fresh.integration.connectCalls).toHaveLength(0);
+});
+
+test("record retries are bounded and a later model list can record the connection", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  fake.failWrites("providerConnected");
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [5, 5] });
+  await connection.register();
+  await connection.signedIn();
+  await waitUntil(() => fake.writeAttempts.length === 3);
+  await new Promise((resolve) => { setTimeout(resolve, 20); });
+  expect(fake.writeAttempts).toHaveLength(3);
+  fake.failWrites(undefined);
+  await connection.signedIn();
+  await waitUntil(() => fake.storage.get("providerConnected") === true);
+  expect(fake.integration.connectCalls).toHaveLength(0);
+  connection.close();
+});
+
+test("closing cancels a pending connection-record retry", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  fake.failWrites("providerConnected");
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true, clearRetryDelaysMs: [20] });
+  await connection.register();
+  await connection.signedIn();
+  await waitUntil(() => fake.writeAttempts.length === 1);
+  connection.close();
+  fake.failWrites(undefined);
+  await new Promise((resolve) => { setTimeout(resolve, 40); });
+  expect(fake.writeAttempts).toHaveLength(1);
+  expect(fake.storage.has("providerConnected")).toBe(false);
+});
+
+test("a failed flag reservation prevents connection but permits it after restart", async () => {
+  const { first, make, restart } = locations();
+  first.failWrites("providerConnected");
+  const a = make(first);
+  await a.register();
+  await a.signedIn();
+  expect(first.integration.connectCalls).toHaveLength(0);
+  expect(first.integration.gated()).toBe(false);
+  const fresh = restart();
+  const b = make(fresh);
+  await b.register();
+  await b.signedIn();
+  expect(fresh.integration.connections).toHaveLength(1);
+  expect(fresh.integration.connectCalls).toHaveLength(1);
+});
+
+test("a late pending write after its deadline is resumed after restart", async () => {
+  const { first, make, restart } = locations();
+  const gate = barrier();
+  first.holdWrites("providerConnected", gate.until, gate.enter);
+  const a = createProviderConnection({ integration: first.context.integration, storage: first.context.storage, warn: () => {}, isOwned: () => true, readDeadlineMs: 20 });
+  await a.register();
+  await a.signedIn();
+  expect(first.integration.connectCalls).toHaveLength(0);
+  expect(first.integration.gated()).toBe(false);
+  gate.release();
+  await waitUntil(() => first.storage.get("providerConnected") === "pending");
+  const fresh = restart();
+  const b = make(fresh);
+  await b.register();
+  await b.signedIn();
+  await waitUntil(() => fresh.storage.get("providerConnected") === true);
+  expect(fresh.integration.connections).toHaveLength(1);
+});
+
+test("a late pending write cannot erase a confirmed connection record", async () => {
+  const { first, second, make, restart } = locations();
+  const gate = barrier();
+  first.holdWrites("providerConnected", gate.until, gate.enter);
+  const a = createProviderConnection({ integration: first.context.integration, storage: first.context.storage, warn: () => {}, isOwned: () => true, readDeadlineMs: 20 });
+  const b = createProviderConnection({ integration: second.context.integration, storage: second.context.storage, warn: () => {}, isOwned: () => true, readDeadlineMs: 20 });
+  await a.register();
+  await b.register();
+  await a.signedIn();
+  await b.signedIn();
+  expect(second.integration.gated()).toBe(false);
+  expect(second.integration.connectCalls).toHaveLength(0);
+  gate.release();
+  await waitUntil(() => first.storage.get("providerConnected") === "pending");
+  const fresh = restart();
+  const c = make(fresh);
+  await c.register();
+  await c.signedIn();
+  expect(fresh.integration.connectCalls).toHaveLength(1);
+  fresh.integration.removeConnections();
+  const again = restart();
+  const d = make(again);
+  await d.register();
+  await d.signedIn();
+  expect(again.integration.connectCalls).toHaveLength(0);
+});
+
+test("a pending write that lands after close is resumed after restart", async () => {
+  const { first, make, restart } = locations();
+  const gate = barrier();
+  first.holdWrites("providerConnected", gate.until, gate.enter);
+  const a = make(first);
+  await a.register();
+  const pending = a.signedIn();
+  await gate.entered;
+  a.close();
+  gate.release();
+  await pending;
+  expect(first.storage.get("providerConnected")).toBe("pending");
+  const fresh = restart();
+  const b = make(fresh);
+  await b.register();
+  await b.signedIn();
+  await waitUntil(() => fresh.storage.get("providerConnected") === true);
+  expect(fresh.integration.connections).toHaveLength(1);
+});
+
+test("removing an auto-connected account remains effective after restart", async () => {
+  const { first, make, restart } = locations();
+  const a = make(first);
+  await a.register();
+  await a.signedIn();
+  first.integration.removeConnections();
+  const fresh = restart();
+  const b = make(fresh);
+  await b.register();
+  await b.signedIn();
+  expect(fresh.integration.connectCalls).toHaveLength(0);
+  expect(fresh.storage.get("providerConnected")).toBe(true);
+});
+
+test("a pending record without a connection is resumed", async () => {
+  const fake = createFakeContext({ directory: "/project", seed: { providerConnected: "pending" } });
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true });
+  await connection.register();
+  await connection.signedIn();
+  await waitUntil(() => fake.storage.get("providerConnected") === true);
+  expect(fake.integration.connections).toHaveLength(1);
+});
+
+test("a pending record with an existing connection is confirmed without connecting", async () => {
+  const fake = createFakeContext({ directory: "/project", seed: { providerConnected: "pending" } });
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => true });
+  await connection.register();
+  await connection.signedIn();
+  await waitUntil(() => fake.storage.get("providerConnected") === true);
+  expect(fake.integration.connectCalls).toHaveLength(0);
+});
+
+test("a manual connection during the pending write does not create another account", async () => {
+  const { first, make } = locations();
+  const gate = barrier();
+  first.holdWrites("providerConnected", gate.until, gate.enter);
+  const connection = make(first);
+  await connection.register();
+  const pending = connection.signedIn();
+  await gate.entered;
+  first.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  gate.release();
+  await pending;
+  expect(first.integration.connectCalls).toHaveLength(0);
+  expect(first.integration.connections).toHaveLength(1);
+});
+
+test("a connection observed and removed during the pending write is not reconnected", async () => {
+  const { first, make } = locations();
+  const gate = barrier();
+  first.holdWrites("providerConnected", gate.until, gate.enter);
+  const connection = make(first);
+  await connection.register();
+  const pending = connection.signedIn();
+  await gate.entered;
+  first.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  await connection.signInNeeded("Sign in");
+  first.integration.removeConnections();
+  gate.release();
+  await pending;
+  expect(first.integration.connectCalls).toHaveLength(0);
+  expect(first.integration.connections).toHaveLength(0);
+});
+
+test("a rejected connect leaves a pending record and another location can connect", async () => {
+  const { first, second, make } = locations();
+  first.integration.failNextConnect();
+  const a = make(first);
+  const b = make(second);
+  await a.register();
+  await b.register();
+  await a.signedIn();
+  expect(first.storage.get("providerConnected")).toBe("pending");
+  expect(first.integration.gated()).toBe(false);
+  await b.signedIn();
+  expect(second.integration.connections).toHaveLength(1);
+  expect(second.integration.gated()).toBe(false);
+});
+
+test("a rejected connect cannot erase a later connection record", async () => {
+  const { first, second, make, restart } = locations();
+  const gate = barrier();
+  first.integration.failNextConnect();
+  first.holdRemoves("providerConnected", gate.until);
+  const a = createProviderConnection({ integration: first.context.integration, storage: first.context.storage, warn: () => {}, isOwned: () => true, readDeadlineMs: 20 });
+  const b = make(second);
+  await a.register();
+  await b.register();
+  await a.signedIn();
+  await b.signedIn();
+  await waitUntil(() => second.storage.get("providerConnected") === true);
+  gate.release();
+  await new Promise((resolve) => { setTimeout(resolve, 10); });
+  expect(second.storage.get("providerConnected")).toBe(true);
+  second.integration.removeConnections();
+  const fresh = restart();
+  const c = make(fresh);
+  await c.register();
+  await c.signedIn();
+  expect(fresh.integration.connectCalls).toHaveLength(0);
+});
+
+test("a rejected connect is recoverable after restart", async () => {
+  const { first, make, restart } = locations();
+  first.integration.failNextConnect();
+  const a = make(first);
+  await a.register();
+  await a.signedIn();
+  expect(first.integration.gated()).toBe(false);
+  expect(first.storage.get("providerConnected")).toBe("pending");
+  const fresh = restart();
+  const b = make(fresh);
+  await b.register();
+  await b.signedIn();
+  expect(fresh.integration.connections).toHaveLength(1);
+  expect(fresh.integration.connectCalls).toHaveLength(1);
 });
 
 test("repeating an authentication message does not report it twice", async () => {
