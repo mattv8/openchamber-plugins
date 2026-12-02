@@ -129,6 +129,22 @@ export const antigravityScenario: HostScenario = {
       await page.getByRole('button', { name: /^Allow once/ }).first().click({ timeout: 30_000 });
       await page.getByText('permission: allow_once', { exact: false }).first().waitFor({ timeout: 60_000 });
     });
+    await check('provider card', async () => {
+      if (!modelSelected) throw new Error('Antigravity model was not selected');
+      await page.getByRole('button', { name: 'Settings', exact: true }).click({ timeout: 30_000 });
+      await page.getByRole('button', { name: 'Providers', exact: true }).click({ timeout: 30_000 });
+      const card = page.getByRole('button', { name: /Connected Google Antigravity/ }).first();
+      try {
+        await card.waitFor({ timeout: 60_000 });
+        const text = (await card.textContent()) ?? '';
+        if (!text.includes('Connected')) throw new Error(`Google Antigravity card does not read Connected: ${text}`);
+        if (text.includes('Accounts:')) throw new Error(`Google Antigravity card shows a duplicate connection: ${text}`);
+      } finally {
+        await page.screenshot({ path: join(evidenceRoot, 'antigravity-providers.png'), fullPage: true });
+        await page.getByRole('button', { name: 'Close settings' }).click({ timeout: 30_000 });
+        await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 30_000 });
+      }
+    });
     await check('fake agent log', async () => {
       const entries = await records(root);
       await writeFile(join(evidenceRoot, 'antigravity-methods.txt'), `${entries.map((entry) => entry.method).join('\n')}\n`);
