@@ -12,7 +12,7 @@ Antigravity and its mark are Google's. This extension is not affiliated with or 
 
 ## Status
 
-The extension has been tested against a scripted stand-in for the CLI inside OpenCode 2.4.3. Those tests cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows and permission prompts appear. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and it has not been run on Windows.
+The extension has been tested against a scripted stand-in for the CLI inside OpenCode 2.4.3. Those tests cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts and Providers card appear. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and it has not been run on Windows.
 
 ## Requirements
 
@@ -41,9 +41,19 @@ In enterprise mode, the extension installs only from a repository your administr
 3. Restart OpenChamber.
 4. Open a new session and choose a Google Antigravity model.
 
+## Connection in Settings
+
+Once the CLI has listed its models, **Settings → Providers** shows a Google Antigravity card that reads **Connected**, with one account marked **External credentials**. That account is a reference to the CLI's own sign-in. The plugin stores no key or token and never reads the CLI's credentials.
+
+- If the CLI reports that it is not signed in, the card reads **Sign in again** and tells you to run `agy`. It returns to **Connected** after the CLI next lists its models. A Providers page that is already open shows the change when you reopen it.
+- Removing the account hides Google Antigravity and its models. The plugin does not connect again on its own. To bring it back, open **Settings → Providers → Connect provider**, choose Google Antigravity, and choose **Connect**.
+- Until the CLI has listed its models for the first time, Google Antigravity is not in the Providers grid or the model picker. It is listed under **Connect provider**.
+
 ## Choose a model and effort
 
 Models come from your account. Effort levels are variants ordered from minimal to max. If you choose no level, a turn uses High when the model offers it. Models with one level show it in the name.
+
+Orchestrator models pair two models in one conversation. The planner named in brackets (Neon, Carbon or Argon) plans and reviews the work, and Gemini 4 Hydrogen carries out the searches, edits and test runs. They have no effort levels. Google's [model guide](https://antigravity.google/docs/models) describes them.
 
 ## Context size
 
@@ -89,7 +99,8 @@ Set `OPENCODE_ANTIGRAVITY_PATH` on the OpenCode server to the CLI's full path. W
 
 ## Troubleshooting
 
-- **Google Antigravity is missing or shows no models.** If the CLI is not found and no model list was saved earlier, the provider is not listed and nothing is logged. Install the CLI and restart OpenChamber. If the provider is listed without models, the reason is in the OpenCode log. Run `agy` in a terminal, fix what it reports, then restart OpenChamber.
+- **Google Antigravity is missing from the model picker.** If the CLI is not found and no model list was saved earlier, the provider is not offered and nothing is logged: install the CLI and restart OpenChamber. Otherwise run `agy` in a terminal, fix what it reports, then restart OpenChamber. If you removed its account in **Settings → Providers**, choose **Connect provider** there and connect Google Antigravity again.
+- **The Google Antigravity card shows no models.** The reason is in the OpenCode log. Run `agy` in a terminal, fix what it reports, then restart OpenChamber.
 - **"Antigravity CLI (agy) not found. Install it and restart OpenChamber. If agy is installed elsewhere, set OPENCODE_ANTIGRAVITY_PATH to its full path."** Install the CLI or set the override to its full path.
 - **"The Antigravity CLI exited before it answered. Run agy in a terminal to see why."** Run `agy` and resolve the error it reports.
 - **"Antigravity is not signed in. Run agy in a terminal and sign in."** Run `agy` and complete sign-in.
@@ -102,5 +113,5 @@ If a control request to the CLI gets no answer within 30 seconds, the plugin sto
 
 ## Remove
 
-Remove the extension in **Settings → Extensions**. The CLI stays installed and signed in.
+Remove the extension in **Settings → Extensions**. Its card in **Settings → Providers** goes with it. The CLI stays installed and signed in.
 
