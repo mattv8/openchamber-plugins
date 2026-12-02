@@ -25,7 +25,7 @@ const makeRoot = async (id: string, version: string, revision?: string): Promise
   await writeFile(resolve(artifact, `${id}.zip`), fixtureBytes);
   if (revision !== undefined) {
     await mkdir(resolve(root, 'testing'), { recursive: true });
-    await writeFile(resolve(root, 'testing/hosts.lock.json'), JSON.stringify({ stock: { revision } }));
+    await writeFile(resolve(root, 'testing/hosts.lock.json'), JSON.stringify({ stock: { repository: 'openchamber/openchamber', version: '2.1.1', revision } }));
   }
   return root;
 };
@@ -50,15 +50,17 @@ test('writes provenance with host SHA for a plugin with a host test', async () =
     hostSHA: hostRevision,
   });
   expect(await readFile(resolve(artifact, 'git-graph.zip.sha256'), 'utf8')).toBe(`${fixtureDigest}  git-graph.zip\n`);
-  expect(await readFile(githubOutput, 'utf8')).toBe(`plugin_sha256=${fixtureDigest}\nhost_test=stock\n`);
+  expect(await readFile(githubOutput, 'utf8')).toBe(`plugin_sha256=${fixtureDigest}\nhost_test=stock\nhost_revision=${hostRevision}\n`);
 });
 
 test('omits host SHA for a plugin without a host test', async () => {
   const root = await makeRoot('antigravity', '1.0.0');
   const githubOutput = resolve(root, 'github-output');
 
-  await writeProvenance({ plugin: pluginById('antigravity'), root, sourceSHA, workflowURL, githubOutput });
-  expect(await readFile(githubOutput, 'utf8')).toBe(`plugin_sha256=${fixtureDigest}\nhost_test=\n`);
+  const { hostTest, ...plugin } = pluginById('antigravity');
+  expect(hostTest).toBe('stock-current');
+  await writeProvenance({ plugin, root, sourceSHA, workflowURL, githubOutput });
+  expect(await readFile(githubOutput, 'utf8')).toBe(`plugin_sha256=${fixtureDigest}\nhost_test=\nhost_revision=\n`);
 
   const provenance = await readJSON(resolve(root, 'artifacts/antigravity/provenance.json'));
   expect(provenance).toEqual({
@@ -68,6 +70,21 @@ test('omits host SHA for a plugin without a host test', async () => {
     archive: { name: 'antigravity.zip', sha256: fixtureDigest },
   });
   expect(provenance).not.toHaveProperty('hostSHA');
+});
+
+test('uses the named host entry and rejects an unknown entry', async () => {
+  const root = await makeRoot('git-graph', '0.4.2', 'b'.repeat(40));
+  const currentRevision = 'c'.repeat(40);
+  await writeFile(resolve(root, 'testing/hosts.lock.json'), JSON.stringify({
+    stock: { repository: 'openchamber/openchamber', version: '2.1.1', revision: 'b'.repeat(40) },
+    current: { repository: 'openchamber/openchamber', version: '2.8.2', revision: currentRevision },
+  }));
+  const plugin = { ...pluginById('git-graph'), hostTest: 'current' };
+  const githubOutput = resolve(root, 'github-output');
+  await writeProvenance({ plugin, root, sourceSHA, workflowURL, githubOutput });
+  expect(await readJSON(resolve(root, 'artifacts/git-graph/provenance.json'))).toHaveProperty('hostSHA', currentRevision);
+  expect(await readFile(githubOutput, 'utf8')).toContain(`host_test=current\nhost_revision=${currentRevision}\n`);
+  await expect(writeProvenance({ plugin: { ...plugin, hostTest: 'missing' }, root, sourceSHA, workflowURL })).rejects.toThrow('missing');
 });
 
 test('rejects an invalid source SHA and an empty workflow URL', async () => {

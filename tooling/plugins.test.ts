@@ -3,6 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { archiveName, artifactDirectory, assertPluginId, distributionBranch, distributionMarker, pluginById, plugins, releaseAssets, releaseMarker, tagPrefix } from './plugins.js';
+import { hostEntry, parseHostLock } from '../testing/scripts/contracts.js';
+
+test('each host test names a locked host', async () => {
+  const lock = parseHostLock(await Bun.file(resolve(import.meta.dir, '../testing/hosts.lock.json')).json());
+  for (const plugin of plugins) if (plugin.hostTest) expect(() => hostEntry(lock, plugin.hostTest!)).not.toThrow();
+  expect(pluginById('antigravity').hostTest).toBe('stock-current');
+});
 
 test('registry has unique ids, one latest plugin, and matching package names', async () => {
   expect(new Set(plugins.map((plugin) => plugin.id)).size).toBe(plugins.length);

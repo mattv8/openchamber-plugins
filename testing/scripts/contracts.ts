@@ -4,9 +4,8 @@ const SHA = /^[0-9a-f]{40}$/;
 
 export type HostTarget = 'stock' | 'electron';
 
-export interface HostLock {
-  stock: { repository: string; version: string; revision: string };
-}
+export type HostEntry = { repository: string; version: string; revision: string };
+export type HostLock = Record<string, HostEntry>;
 
 function isRepository(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value);
@@ -18,13 +17,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function parseHostLock(value: unknown): HostLock {
   if (!isRecord(value) || !isRecord(value.stock)) throw new Error('hosts.lock.json must contain stock provenance.');
-  const { stock } = value;
-  if (!isRepository(stock.repository)) throw new Error('stock.repository must be an allowlisted owner/repository.');
-  if (typeof stock.version !== 'string' || stock.version.length === 0) throw new Error('stock.version is required.');
-  if (typeof stock.revision !== 'string' || !SHA.test(stock.revision)) throw new Error('stock.revision must be a lowercase 40-character SHA.');
-  return { stock: { repository: stock.repository, version: stock.version, revision: stock.revision } };
+  const entries: HostLock = {};
+  for (const [name, entry] of Object.entries(value)) {
+    if (!isRecord(entry)) throw new Error(`${name} must contain host provenance.`);
+    if (!isRepository(entry.repository)) throw new Error(`${name}.repository must be an allowlisted owner/repository.`);
+    if (typeof entry.version !== 'string' || entry.version.length === 0) throw new Error(`${name}.version is required.`);
+    if (typeof entry.revision !== 'string' || !SHA.test(entry.revision)) throw new Error(`${name}.revision must be a lowercase 40-character SHA.`);
+    Object.defineProperty(entries, name, { value: { repository: entry.repository, version: entry.version, revision: entry.revision }, enumerable: true });
+  }
+  return entries;
 }
 
+export function hostEntry(lock: HostLock, name: string): HostEntry {
+  if (!Object.hasOwn(lock, name)) throw new Error(`Unknown host lock entry: ${name}`);
+  return lock[name]!;
+}
 function isRepositoryRemote(remote: string, repository: string): boolean {
   return new RegExp(`(?:github\\.com[:/]|^)${repository.replace('/', '[/]')}(?:\\.git)?$`).test(remote);
 }

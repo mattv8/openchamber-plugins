@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { archiveName, artifactDirectory, pluginById, type PluginRelease } from './plugins.js';
+import { hostEntry, parseHostLock } from '../testing/scripts/contracts.js';
 
 interface ProvenanceOptions {
   readonly plugin: PluginRelease;
@@ -28,9 +29,7 @@ const readPluginVersion = async (directory: string): Promise<string> => {
 const readHostSHA = async (root: string, plugin: PluginRelease): Promise<string | undefined> => {
   if (plugin.hostTest === undefined) return undefined;
   const lock = await Bun.file(resolve(root, 'testing/hosts.lock.json')).json();
-  const revision = lock?.[plugin.hostTest]?.revision;
-  if (typeof revision !== 'string') throw new Error(`Missing ${plugin.hostTest} host revision in testing/hosts.lock.json`);
-  return revision;
+  return hostEntry(parseHostLock(lock), plugin.hostTest).revision;
 };
 
 const sha256Of = async (file: string): Promise<string> =>
@@ -54,7 +53,7 @@ export const writeProvenance = async (options: ProvenanceOptions): Promise<strin
   };
   await Bun.write(resolve(directory, `${archive}.sha256`), `${digest}  ${archive}\n`);
   await Bun.write(resolve(directory, 'provenance.json'), `${JSON.stringify(provenance, null, 2)}\n`);
-  if (options.githubOutput !== undefined) await appendFile(options.githubOutput, `plugin_sha256=${digest}\nhost_test=${plugin.hostTest ?? ''}\n`);
+  if (options.githubOutput !== undefined) await appendFile(options.githubOutput, `plugin_sha256=${digest}\nhost_test=${plugin.hostTest ?? ''}\nhost_revision=${hostSHA ?? ''}\n`);
   return digest;
 };
 

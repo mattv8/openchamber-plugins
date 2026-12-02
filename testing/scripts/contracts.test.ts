@@ -1,10 +1,19 @@
 import { describe, expect, test } from 'bun:test';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
-import { electronExecutableCandidates, hasTrustedHostRemote, hostEnvironment, isCleanGitStatus, isolatedEnvironment, parseHostLock, uploadHeaders } from './contracts.js';
+import { electronExecutableCandidates, hasTrustedHostRemote, hostEntry, hostEnvironment, isCleanGitStatus, isolatedEnvironment, parseHostLock, uploadHeaders } from './contracts.js';
 import { assertNativeProcessesStopped, authenticatedHeaders, electronLaunchEnvironment, requireElectronAssets, runtimeConnection } from './electron.js';
 
 describe('isolated host contracts', () => {
+  test('validates and selects named hosts', () => {
+    const stock = { repository: 'openchamber/openchamber', version: '2.1.1', revision: 'a'.repeat(40) };
+    const current = { ...stock, version: '2.8.2', revision: 'b'.repeat(40) };
+    const lock = parseHostLock({ stock, 'stock-current': current });
+    expect(hostEntry(lock, 'stock-current')).toEqual(current);
+    expect(() => hostEntry(lock, 'missing')).toThrow('missing');
+    expect(() => parseHostLock({ stock, bad: { ...current, revision: 'short' } })).toThrow('bad.revision');
+    expect(() => parseHostLock({ current })).toThrow('stock');
+  });
   test('rejects a stock lock whose revision is not a full commit identity', () => {
     expect(() => parseHostLock({ stock: { repository: 'openchamber/openchamber', version: '2.0.1', revision: 'short' } })).toThrow('stock.revision');
   });

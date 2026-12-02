@@ -20,6 +20,7 @@ jobs:
     outputs:
       plugin_sha256: ${{ steps.provenance.outputs.plugin_sha256 }}
       host_test: ${{ steps.provenance.outputs.host_test }}
+      host_revision: ${{ steps.provenance.outputs.host_revision }}
     env:
       PLUGIN: ${{ inputs.plugin }}
     steps:
@@ -49,9 +50,18 @@ jobs:
 
   test-host:
     needs: build
-    if: needs.build.outputs.host_test == 'stock'
+    if: needs.build.outputs.host_test != ''
     runs-on: ubuntu-latest
+    env:
+      PLUGIN: ${{ inputs.plugin }}
+      HOST_REVISION: ${{ needs.build.outputs.host_revision }}
     steps:
+      - name: Validate the pinned host revision
+        run: |
+          if [[ ! "$HOST_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Pinned host revision must be 40 lowercase hex characters" >&2
+            exit 1
+          fi
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ inputs.source_sha || github.sha }}
@@ -63,9 +73,17 @@ jobs:
           path: artifacts/${{ inputs.plugin }}
       - name: Check out allowlisted v2 host source only
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with: { repository: openchamber/openchamber, ref: e302062e3be0686986594fddabdafd8a97c129e5, path: .cache/stock-host, persist-credentials: false }
+        with: { repository: openchamber/openchamber, ref: "${{ needs.build.outputs.host_revision }}", path: .cache/stock-host, persist-credentials: false }
       - name: Verify allowlisted host revision
-        run: test "$(git -C .cache/stock-host rev-parse HEAD)" = e302062e3be0686986594fddabdafd8a97c129e5
+        run: test "$(git -C .cache/stock-host rev-parse HEAD)" = "$HOST_REVISION"
+      - name: Read the Bun version named by the host
+        id: host-package
+        run: echo "packageManager=$(jq -r '.packageManager // ""' .cache/stock-host/package.json)" >> "$GITHUB_OUTPUT"
+      - name: Install the Bun version the host names
+        if: startsWith(steps.host-package.outputs.packageManager, 'bun@')
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .cache/stock-host/package.json
       - name: Build the allowlisted web host
         working-directory: .cache/stock-host
         run: |
@@ -88,4 +106,4 @@ jobs:
           OPENCHAMBER_HOST_SOURCE: ${{ github.workspace }}/.cache/stock-host
           OPENCHAMBER_PLUGIN_ZIP: ${{ github.workspace }}/artifacts/${{ inputs.plugin }}/${{ inputs.plugin }}.zip
           OPENCHAMBER_TEST_OPENCODE_BINARY: ${{ github.workspace }}/.cache/opencode-cli/opencode
-        run: bun run test:app:stock
+        run: bun run tooling/test-app.ts stock "$PLUGIN"
