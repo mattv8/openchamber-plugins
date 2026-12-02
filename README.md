@@ -1,43 +1,144 @@
 # OpenChamber plugins
 
-This repository contains independently installable OpenChamber plugins. `main` contains their source; the `git-graph` branch contains the prebuilt, installable Git Graph package.
+Extensions for [OpenChamber](https://openchamber.dev), the web and desktop interface for OpenCode. Each one installs from **Settings → Extensions** in OpenChamber.
 
-## Download
+![A session running a Google Antigravity model, with the Git graph in the Work Status panel](.github/screenshots/hero.png)
 
-| Plugin | Download | Requirements |
-| --- | --- | --- |
-| [Git Graph](plugins/git-graph) | [Latest ZIP](https://github.com/mattv8/openchamber-plugins/releases/latest/download/git-graph.zip) · [All releases](https://github.com/mattv8/openchamber-plugins/releases) | OpenChamber 2.1.1+ |
+## Plugins
 
-## Install with update checks
+| Plugin | What it adds | Paste into **Add extension** | Needs |
+| --- | --- | --- | --- |
+| [Git Graph](#git-graph) | A commit graph in the Work Status panel, with hover cards, changed files and a commit menu | `https://github.com/mattv8/openchamber-plugins.git#git-graph` | OpenChamber 2.1.1 or later, `git` |
+| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer | Build it first, then add `artifacts/antigravity/antigravity.zip` ([steps](#build-and-add-it)) | OpenChamber 2.8.1 or later, the Antigravity CLI, [Bun](https://bun.sh) and `zip` to build |
 
-In OpenChamber, choose **Settings → Extensions → Add** and enter this Git URL:
+## Add a plugin
+
+1. In OpenChamber, open **Settings → Extensions** and choose **Add extension**.
+2. Paste the value from the table into **Folder, ZIP, or URL** and choose **Add**.
+3. OpenChamber lists what the plugin asks for. Choose **Allow and enable**.
+
+<img src=".github/screenshots/install-add.png" width="600" alt="The Add extension dialog with the Git Graph URL pasted in">
+
+A plugin added from a Git URL gets update checks. When a newer version is published, its card in **Settings → Extensions** shows **Update available**. A ZIP never updates; add the newer ZIP to replace it.
+
+OpenChamber's VS Code extension does not load extensions.
+
+## Git Graph
+
+A graph of your project's commits and branches in the Work Status panel, next to the chat.
+
+### Install
+
+Paste this into **Add extension**. It installs the latest release and keeps update checks:
 
 ```text
 https://github.com/mattv8/openchamber-plugins.git#git-graph
 ```
 
-Keep the `#git-graph` suffix: it selects the prebuilt plugin branch. The bare repository URL selects `main`, whose workspace `package.json` is not an extension and produces “package.json is invalid.”
+Keep `#git-graph` at the end. Without it OpenChamber reads the source branch and stops with "package.json is invalid."
 
-Approve the Git service and GitHub avatar origin, then open **Work Status → Git** in a project. OpenChamber remembers the Git URL and branch for update checks; use the extension's update controls to apply a newer version. Updates are not installed automatically in the background.
+To install a fixed copy without update checks, paste the release ZIP instead:
 
-For a ZIP install, select the **`git-graph.zip` release asset** in the same Add dialog. Do not use GitHub's “Source code” archives. ZIP installs do not retain a Git origin for branch-based updates.
+```text
+https://github.com/mattv8/openchamber-plugins/releases/latest/download/git-graph.zip
+```
 
-Git Graph provides the Work Status graph with header range controls, commit hover cards, inline changed-file lists and a commit action menu. The original native combined workspace still awaits host integration hooks.
+Older versions, checksums and release notes are on the [releases page](https://github.com/mattv8/openchamber-plugins/releases).
 
-## Releases
+OpenChamber then asks you to allow two things. The graph reads your repository with `git`, and looks up GitHub authors with `gh` when it is installed. Author avatars load from `avatars.githubusercontent.com`.
 
-Changes to plugin code or build inputs on `main` automatically run verification, build the ZIP, test it in the pinned OpenChamber host, and publish a tagged GitHub release. The first Git Graph release uses the package's starting version; later releases automatically increment the patch version. Raising the source package version sets a new minimum for a minor or major release.
+<img src=".github/screenshots/install-allow-git-graph.png" width="472" alt="Allow Git Graph: run a local service that runs git and gh, and load data from avatars.githubusercontent.com">
 
-Tags use `git-graph/vX.Y.Z`. Each release includes `git-graph.zip`, a SHA-256 checksum, build provenance, and release notes. After publication, the same verified ZIP contents are committed to the `git-graph` distribution branch. That branch is updated only after the release checks pass; it never builds on the user's machine. The ZIP download above follows the latest published release. Documentation-only changes do not increment the plugin version.
+### Read and act on the graph
 
-## Development
+Open a session in a project, then expand **Git** in the Work Status panel on the right. The section starts collapsed and only appears when a project is open.
 
-Run `bun install`, then use `bun run check` and `bun test`. Build the plugin with `bun run build -- git-graph`; package it with `bun run package -- git-graph`.
+- **Range** in the section header picks which commits to show: **Auto**, **All**, or **Manual**, where you list the branches yourself. The choice is saved per repository on this device. **Refresh** reloads the graph.
+- **Hover** a commit to see its author, date, message, change count and branches, with **Copy commit hash**, **Open diff** and, for GitHub remotes, **Open on GitHub**.
+- **Click** a commit to list the files it changed. Clicking a file opens the whole commit in OpenChamber's Diff view.
+- **Right-click** a commit, or press Shift+F10, for checkout, branch, tag, cherry-pick, revert, merge, rebase and reset. Each action shows your current branch and any uncommitted changes before it runs.
 
-For the browser regression tests, install Chromium with `bunx playwright install chromium`, then run `bun run test:browser`. They cover status-section recovery and repository-scoped mutation guards.
+<img src=".github/screenshots/git-graph-hover.png" width="665" alt="Hovering a commit on the feature/budgets branch shows its author, date, message and actions">
 
-Release archives have a plugin `package.json` at their ZIP root plus precompiled assets. They never build during installation.
+<table>
+  <tr>
+    <td><img src=".github/screenshots/git-graph-files.png" width="315" alt="A clicked commit lists the file it changed"></td>
+    <td><img src=".github/screenshots/git-graph-menu.png" width="273" alt="The commit menu: copy SHA, checkout, create branch or tag, cherry-pick, revert, merge, rebase and reset"></td>
+  </tr>
+</table>
 
-The release archive is `artifacts/git-graph/git-graph.zip`. It uses the published `@openchamber/sdk@2.1.1` contract and requires OpenChamber 2.1.1 or later.
+For GitHub remotes, the hover card shows the author's GitHub username and avatar. The plugin asks the GitHub CLI (`gh`) with the login it already has. Without `gh`, it uses GitHub's public API, which cannot see private repositories. Commit messages, branches and changed files never need GitHub.
 
-Repository-specific agent guidance lives in [`.agents/`](.agents/). Historical plans and feature evidence are local, ignored scratch under `.opencode/`.
+## Google Antigravity (preview)
+
+Google Antigravity's models appear in OpenChamber's model picker. Each reply comes from the Antigravity CLI (`agy`) running on your computer, with its own sign-in, tools and conversation.
+
+> [!WARNING]
+> **Preview.** The plugin's tests run against a scripted stand-in for the CLI, in OpenCode 2.4.3 and OpenChamber 2.8.2. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and the plugin has not been tried on Windows.
+>
+> **Google's terms.** Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through its supported interfaces, such as the Agent Client Protocol behind a third-party UI. This plugin runs only `agy acp` and never reads the CLI's credentials. Google decides how it enforces its terms, and at least one person reported a suspended Antigravity account after using a similar wrapper. The terms say a suspension does not affect the rest of your Google account. Use the plugin at your own risk. It is not made or endorsed by Google.
+>
+> **Your data.** Google records what you send through the CLI and may use it to improve its products, as those terms describe. Antigravity's own settings control part of that use.
+
+### Before you start
+
+1. [Install the Antigravity CLI](https://antigravity.google/docs/getting-started/).
+2. Run `agy` in a terminal once and sign in.
+3. Install [Bun](https://bun.sh), `git` and `zip` to build the plugin. There is no published download yet.
+
+Sign in before you add the plugin. It reads the model list when it loads, so if you sign in later, restart OpenChamber.
+
+### Build and add it
+
+Run these in a terminal:
+
+```sh
+git clone https://github.com/mattv8/openchamber-plugins.git
+cd openchamber-plugins
+bun install
+bun run build -- antigravity
+bun run package -- antigravity
+```
+
+The last command writes `artifacts/antigravity/antigravity.zip`. In **Settings → Extensions → Add extension**, drop the ZIP on the **Folder, ZIP, or URL** field or pick it with the archive button next to it. If OpenChamber runs on the same computer, you can also paste the ZIP's full path. Allow it to add a plugin to OpenCode.
+
+<img src=".github/screenshots/install-allow-antigravity.png" width="472" alt="Allow Google Antigravity: add a plugin to OpenCode">
+
+OpenChamber loads the plugin into the OpenCode it runs for you, without a restart.
+
+If OpenChamber connects to an OpenCode it did not start, or your environment sets `OPENCODE_CONFIG`, the plugin's page in **Settings → Extensions** offers **Add to global config** instead. That writes the plugin into your global OpenCode config. It then runs in every OpenCode on this computer, including the terminal, and stays on while the extension is off. Manage that entry in **Settings → Plugins**.
+
+### Pick a model and work with it
+
+Pick a model under **Google Antigravity** in the model picker. The list comes from your Antigravity account. The screenshots in this section use a demo project and a scripted stand-in for the CLI, which returns the model list that `agy` 1.5.21 reported. Models with several effort levels offer them the same way other models offer thinking levels; without a choice, a turn uses High when the model has it.
+
+<img src=".github/screenshots/antigravity-models.png" width="648" alt="The model picker filtered to Google Antigravity: Gemini 4 Neon, Carbon and Hydrogen, three Orchestrator models, Claude Opus 5.5 and Claude Sonnet 5.5">
+
+The picker shows a context size of 1B for every Antigravity model, and the Work Status panel shows the context as 0%. The CLI keeps its own context. The plugin reports that large number so OpenCode does not compact the session on its own.
+
+The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read file**, **Write file** and **Run command**. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use. A rule set to ask shows a prompt, and the CLI waits for your answer.
+
+<img src=".github/screenshots/antigravity-permission.png" width="759" alt="A permission prompt asking to run bun test tests/parse.test.ts, with Deny, Always and Allow once">
+
+A few things work differently from other models:
+
+- The CLI only sees messages you send. Earlier messages from before you switched to Antigravity, subagent results and shell output do not reach it.
+- OpenChamber's own agent tools are not available during an Antigravity turn.
+- Session titles and compaction summaries are made without a model, so Antigravity never answers them.
+
+The [plugin's README](plugins/antigravity/README.md) covers how a turn works, permissions, where the plugin looks for `agy`, and error messages.
+
+## Remove a plugin
+
+Open **Settings → Extensions**, choose the plugin's card, and choose **Remove**. Removing Google Antigravity leaves the Antigravity CLI installed and signed in. If you used **Add to global config**, OpenCode then lists that entry as a failed plugin until you delete it in **Settings → Plugins**.
+
+## Troubleshooting
+
+- **"package.json is invalid."** The Git URL is missing `#git-graph`.
+- **No Git section in Work Status.** Open a session in a project. The section is hidden when no project is open.
+- **No GitHub names or avatars on hover cards.** Run `gh auth login` on the computer that runs OpenChamber, or check that the repository is public.
+- **Google Antigravity is not in the model picker.** Run `agy` in a terminal and fix what it reports, then restart OpenChamber. The [plugin's troubleshooting list](plugins/antigravity/README.md#troubleshooting) explains each error message.
+
+## Build from source
+
+[DEVELOPMENT.md](DEVELOPMENT.md) covers building, testing and releasing the plugins.
