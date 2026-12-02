@@ -1,0 +1,100 @@
+import { createRequire, isBuiltin } from 'node:module';
+import { existsSync, readFileSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import type { parseManifestJson } from '@openchamber/sdk/schemas';
+import ts from 'typescript';
+
+const plugin = resolve(import.meta.dir, '../plugins/antigravity');
+const logoLimit = 1024 * 1024;
+
+export const antigravityManifest = () => {
+  const source = JSON.parse(readFileSync(resolve(plugin, 'package.json'), 'utf8'));
+  return {
+    name: source.name as string,
+    version: source.version as string,
+    description: source.description as string,
+    type: 'module',
+    openchamber: source.openchamber as {
+      apiVersion: number;
+      engines: { openchamber: string };
+      contributes: {
+        panel: { id: string; name: string; icon: string };
+        opencodePlugin: string;
+        providerLogos: { antigravity: string };
+      };
+    },
+  };
+};
+
+export const assertAntigravityManifest = async (manifest: unknown): Promise<void> => {
+  const require = createRequire(resolve(plugin, 'package.json'));
+  const { parseManifestJson: parse } = await import(require.resolve('@openchamber/sdk/schemas')) as { parseManifestJson: typeof parseManifestJson };
+  const result = parse(JSON.stringify(manifest));
+  if (!result.ok) throw new Error(`Invalid Antigravity manifest: ${result.code}: ${result.message}`);
+  const contributes = result.manifest.contributes;
+  if (!('opencodePlugin' in contributes) || !('providerLogos' in contributes)) throw new Error('Missing Antigravity contributions');
+};
+
+const assertLiteralModuleCalls = (source: string): void => {
+  const file = ts.createSourceFile('bundle.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === 'createRequire') {
+      throw new Error('Plugin bundle references createRequire');
+    }
+    if (ts.isElementAccessExpression(node) && (ts.isStringLiteral(node.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(node.argumentExpression))
+      && node.argumentExpression.text === 'createRequire') {
+      throw new Error('Plugin bundle references createRequire');
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if ((ts.isPropertyAccessExpression(callee) && callee.name.text === 'require')
+        || (ts.isElementAccessExpression(callee) && (ts.isStringLiteral(callee.argumentExpression) || ts.isNoSubstitutionTemplateLiteral(callee.argumentExpression)) && callee.argumentExpression.text === 'require')) {
+        throw new Error('Plugin bundle calls a require property');
+      }
+      const isModuleLoad = node.expression.kind === ts.SyntaxKind.ImportKeyword
+        || (ts.isIdentifier(node.expression) && node.expression.text === 'require');
+      if (isModuleLoad && (node.arguments.length !== 1 || !node.arguments[0] || !ts.isStringLiteral(node.arguments[0]))) {
+        throw new Error('Plugin bundle contains a nonliteral module load');
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+};
+
+export const assertAntigravityImports = (source: string): void => {
+  assertLiteralModuleCalls(source);
+  const imports = new Bun.Transpiler({ loader: 'js' }).scanImports(source);
+  for (const item of imports) {
+    if (!item.path.startsWith('node:') || !isBuiltin(item.path)) {
+      throw new Error(`Plugin bundle contains external import: ${item.path}`);
+    }
+  }
+};
+
+const validateFiles = async (directory: string): Promise<void> => {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = resolve(directory, entry.name);
+    if (entry.name === 'node_modules' || entry.name === 'fixtures' || entry.name.endsWith('.map')) {
+      throw new Error(`Forbidden release asset: ${path}`);
+    }
+    if (entry.isDirectory()) await validateFiles(path);
+  }
+};
+
+export const validateAntigravityTree = async (root: string): Promise<void> => {
+  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json', 'dist/plugin/index.js', 'dist/plugin/package.json', 'assets/antigravity.svg']) {
+    if (!existsSync(resolve(root, file))) throw new Error(`Missing release asset: ${file}`);
+  }
+  const manifest = await Bun.file(resolve(root, 'package.json')).json();
+  await assertAntigravityManifest(manifest);
+  const packed = await Bun.file(resolve(root, 'dist/manifests/package.json')).json();
+  if (JSON.stringify(manifest) !== JSON.stringify(packed)) throw new Error('Release manifests differ');
+  const packageJson = await Bun.file(resolve(root, 'dist/plugin/package.json')).text();
+  if (packageJson !== '{ "type": "module" }\n') throw new Error('Invalid plugin package.json');
+  const size = (await stat(resolve(root, 'assets/antigravity.svg'))).size;
+  if (!size || size > logoLimit) throw new Error('Invalid provider logo size');
+  assertAntigravityImports(await Bun.file(resolve(root, 'dist/plugin/index.js')).text());
+  await validateFiles(root);
+};

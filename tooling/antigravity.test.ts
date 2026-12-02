@@ -1,0 +1,68 @@
+import { expect, test } from 'bun:test';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { resolve } from 'node:path';
+import { antigravityManifest, assertAntigravityImports, assertAntigravityManifest, validateAntigravityTree } from './antigravity.js';
+
+test('the release manifest declares the provider contributions', async () => {
+  const manifest = antigravityManifest();
+  await expect(assertAntigravityManifest(manifest)).resolves.toBeUndefined();
+  expect(manifest.description).toBe('Runs Google Antigravity models through the Antigravity CLI on this computer.');
+  expect(manifest.openchamber.contributes).toEqual({
+    panel: { id: 'antigravity', name: 'Google Antigravity', icon: 'assets/antigravity.svg' },
+    opencodePlugin: 'dist/plugin',
+    providerLogos: { antigravity: 'assets/antigravity.svg' },
+  });
+});
+
+test('the plugin bundle imports only node builtins', () => {
+  expect(() => assertAntigravityImports('import fs from "node:fs"; import("node:path")')).not.toThrow();
+  expect(() => assertAntigravityImports('import x from "external"')).toThrow();
+  expect(() => assertAntigravityImports('import("external")')).toThrow();
+  expect(() => assertAntigravityImports('import(name)')).toThrow();
+  expect(() => assertAntigravityImports('import /* comment */ (name)')).toThrow();
+  expect(() => assertAntigravityImports('import("node:fs" + name)')).toThrow();
+  expect(() => assertAntigravityImports('require(name)')).toThrow();
+  expect(() => assertAntigravityImports('module.require(name)')).toThrow();
+  expect(() => assertAntigravityImports('module["require"](x)')).toThrow();
+  expect(() => assertAntigravityImports("module['require'](x)")).toThrow();
+  expect(() => assertAntigravityImports('module[`require`](x)')).toThrow();
+  expect(() => assertAntigravityImports('m["createRequire"]')).toThrow();
+  expect(() => assertAntigravityImports('import { createRequire as loader } from "node:module"')).toThrow();
+  expect(() => assertAntigravityImports('const loader = createRequire(import.meta.url); loader(name)')).toThrow();
+  expect(() => assertAntigravityImports('const s = `text ${require(name)}`')).toThrow();
+  expect(() => assertAntigravityImports('const r = /[//]/; require(name)')).toThrow();
+  expect(() => assertAntigravityImports('import x from "node:fs"; await import("node:path"); require("node:os")')).not.toThrow();
+  expect(() => assertAntigravityImports('import "node:test"')).not.toThrow();
+  expect(() => assertAntigravityImports('import "fs"')).toThrow();
+  expect(() => assertAntigravityImports('const s = \'import("x")\'; // import("x")\n/* require(name) */')).not.toThrow();
+  expect(() => assertAntigravityImports('const s = `import("x")`')).not.toThrow();
+  expect(() => assertAntigravityImports('const s = "createRequire module.require("; // createRequire module.require(')).not.toThrow();
+  expect(() => assertAntigravityImports('import y from "zod"')).toThrow();
+});
+
+test('importing the tooling module does not load the plugin SDK', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'antigravity-module-'));
+  try {
+    await mkdir(resolve(root, 'tooling'));
+    await copyFile(resolve(import.meta.dir, 'antigravity.ts'), resolve(root, 'tooling/antigravity.ts'));
+    const result = Bun.spawnSync([process.execPath, '-e', `await import(${JSON.stringify(resolve(root, 'tooling/antigravity.ts'))})`], { cwd: root });
+    expect(result.exitCode).toBe(0);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('release validation rejects a missing plugin entry', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'antigravity-release-'));
+  try {
+    await writeFile(resolve(root, 'package.json'), JSON.stringify(antigravityManifest()));
+    await mkdir(resolve(root, 'dist/manifests'), { recursive: true });
+    for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json']) {
+      await writeFile(resolve(root, file), '');
+    }
+    await expect(validateAntigravityTree(root)).rejects.toThrow('dist/plugin/index.js');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
