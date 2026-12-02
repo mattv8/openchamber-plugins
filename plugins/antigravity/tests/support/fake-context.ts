@@ -1,4 +1,4 @@
-import type { ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration } from "../../src/plugin/host.js";
+import type { ConnectionInfo, ConnectionStatus, IntegrationEditor, ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration } from "../../src/plugin/host.js";
 import { PROVIDER_ID } from "../../src/plugin/catalog.js";
 
 type StorageValue = Parameters<PluginContext["storage"]["set"]>[1];
@@ -58,6 +58,7 @@ export interface FakeContext {
   /** Event types requested by each `event.subscribe` call. */
   readonly subscriptions: readonly string[];
   readonly permission: PluginContext["permission"];
+  readonly integration: FakeIntegration;
   reloadCount(): number;
   reloadOffers(): ProviderAdd[];
   failReloads(fail: boolean): void;
@@ -73,6 +74,8 @@ export interface FakeContext {
   failContextReads(fail: boolean): void;
   /** Writes to this key reject; `undefined` clears the fault. */
   failWrites(key: string | undefined): void;
+  failReads(key: string | undefined): void;
+  holdReads(key: string, until: Promise<void>): void;
   /** Writes to this key wait for `until` before they land. */
   holdWrites(key: string, until: Promise<void>): void;
 }
@@ -82,6 +85,7 @@ export interface FakeContextOptions {
   readonly workspaceID?: string;
   readonly seed?: Readonly<Record<string, StorageValue>>;
   readonly sharedStorage?: Map<string, StorageValue>;
+  readonly sharedConnections?: ConnectionInfo[];
   readonly replayOnReload?: boolean;
   /** The registration with this name rejects, named like `session:retry` or `transform`. */
   readonly rejectRegistration?: string;
@@ -89,6 +93,161 @@ export interface FakeContextOptions {
   readonly hangRemoveKey?: string;
   /** `storage.get` for this key rejects. */
   readonly failGetKey?: string;
+  readonly withoutIntegration?: boolean;
+  readonly onDispose?: (name: string) => void;
+}
+
+export interface FakeIntegration {
+  readonly connections: readonly ConnectionInfo[];
+  readonly methods: readonly { readonly id: string; readonly type: "external"; readonly label: string }[];
+  readonly statusCalls: readonly { readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }[];
+  readonly name: string | undefined;
+  gated(): boolean;
+  readonly connectCalls: readonly string[];
+  readonly reloadsDuringTransform: number;
+  readonly reloadCalls: number;
+  failConnect(fail: boolean): void;
+  failNextConnect(): void;
+  failMethod(fail: boolean): void;
+  failIntegrationReload(fail: boolean): void;
+  failStatus(fail: boolean): void;
+  failActive(fail: boolean): void;
+  hideActiveStatus(hide: boolean): void;
+  holdActive(until: Promise<void>, entered?: () => void): void;
+  holdConnect(until: Promise<void>, entered?: () => void, finished?: () => void): void;
+  holdStatus(until: Promise<void>, entered?: () => void): void;
+  holdIntegrationReload(until: Promise<void>, entered?: () => void): void;
+  seedConnection(connection: ConnectionInfo): void;
+  removeConnections(): void;
+}
+
+function createIntegrationFake(register: (name: string) => Registration, connections: ConnectionInfo[]): { api: NonNullable<PluginContext["integration"]>; inspection: FakeIntegration } {
+  const callbacks: ((editor: IntegrationEditor) => void)[] = [];
+  const methods: { id: string; type: "external"; label: string }[] = [];
+  const statusCalls: { connection: ConnectionInfo; status: ConnectionStatus | undefined }[] = [];
+  const connectCalls: string[] = [];
+  const integrations = new Map<string, { name: string; methods: typeof methods }>();
+  let name: string | undefined;
+  let connectFails = false;
+  let nextConnectFails = false;
+  let methodFails = false;
+  let reloadFails = false;
+  let statusFails = false;
+  let activeFails = false;
+  let hideStatus = false;
+  let activeHold: Promise<void> | undefined;
+  let reloadHold: Promise<void> | undefined;
+  let connectHold: Promise<void> | undefined;
+  let statusHold: Promise<void> | undefined;
+  let activeEntered: (() => void) | undefined;
+  let connectEntered: (() => void) | undefined;
+  let connectFinished: (() => void) | undefined;
+  let statusEntered: (() => void) | undefined;
+  let reloadEntered: (() => void) | undefined;
+  let insideTransform = false;
+  let reloadsDuringTransform = 0;
+  let reloadCalls = 0;
+  const replay = (): void => {
+    name = undefined;
+    methods.length = 0;
+    integrations.clear();
+    const editor: IntegrationEditor = {
+      update: (id, update) => {
+        const existing = integrations.get(id) ?? { name: id, methods: [] };
+        const item = { id, name: existing.name };
+        update(item);
+        existing.name = item.name;
+        integrations.set(id, existing);
+        if (id === PROVIDER_ID) name = item.name;
+      },
+      method: { update: ({ integrationID, method }) => {
+        if (methodFails) throw new Error("method failed");
+        const existing = integrations.get(integrationID) ?? { name: integrationID, methods: [] };
+        existing.methods.push(method);
+        integrations.set(integrationID, existing);
+        if (integrationID === PROVIDER_ID) { methods.push(method); name = existing.name; }
+      } },
+    };
+    insideTransform = true;
+    try { for (const callback of callbacks) callback(editor); } finally { insideTransform = false; }
+  };
+  const api: NonNullable<PluginContext["integration"]> = {
+    transform: async (callback) => {
+      const registration = register("integration");
+      callbacks.push(callback);
+      replay();
+      let disposed = false;
+      return { dispose: async () => {
+        if (disposed) return;
+        disposed = true;
+        callbacks.splice(callbacks.indexOf(callback), 1);
+        await registration.dispose();
+        replay();
+      } };
+    },
+    reload: async () => { reloadCalls += 1; if (insideTransform) reloadsDuringTransform += 1; reloadEntered?.(); await reloadHold; if (reloadFails) throw new Error("integration reload failed"); replay(); },
+    connect: { external: async ({ integrationID, methodID }) => {
+      connectCalls.push(methodID);
+      connectEntered?.();
+      try {
+        if (!integrations.get(integrationID)?.methods.some((method) => method.id === methodID)) throw new Error("method not registered");
+        await connectHold;
+        if (nextConnectFails) { nextConnectFails = false; throw new Error("connect failed"); }
+        if (connectFails) throw new Error("connect failed");
+        connections.push({ type: "credential", id: `credential-${connections.length + 1}`, label: "Google Antigravity", method: "external" });
+      } finally { connectFinished?.(); }
+    } },
+    connection: {
+      active: async () => {
+        activeEntered?.();
+        await activeHold;
+        if (activeFails) throw new Error("active failed");
+        const connection = connections.at(-1);
+        if (!connection || !hideStatus) return connection;
+        return connection.type === "credential"
+          ? { type: connection.type, id: connection.id, label: connection.label, method: connection.method }
+          : { type: connection.type, name: connection.name };
+      },
+      status: async ({ connection, status }) => {
+        statusEntered?.();
+        await statusHold;
+        if (statusFails) throw new Error("status failed");
+        statusCalls.push({ connection, status });
+        const index = connections.findIndex((item) => item.type === "credential" && connection.type === "credential"
+          ? item.id === connection.id
+          : item.type === "env" && connection.type === "env" && item.name === connection.name);
+        if (index >= 0) {
+          const rest: ConnectionInfo = connection.type === "credential"
+            ? { type: connection.type, id: connection.id, label: connection.label, method: connection.method }
+            : { type: connection.type, name: connection.name };
+          connections[index] = status === undefined ? rest : { ...rest, status };
+        }
+      },
+    },
+  };
+  return {
+    api,
+    inspection: {
+      connections, methods, statusCalls, connectCalls,
+      get name() { return name; },
+      get reloadsDuringTransform() { return reloadsDuringTransform; },
+      get reloadCalls() { return reloadCalls; },
+      gated: () => integrations.has(PROVIDER_ID) && connections.length === 0,
+      failConnect(fail) { connectFails = fail; },
+      failNextConnect() { nextConnectFails = true; },
+      failMethod(fail) { methodFails = fail; },
+      failIntegrationReload(fail) { reloadFails = fail; },
+      failStatus(fail) { statusFails = fail; },
+      failActive(fail) { activeFails = fail; },
+      hideActiveStatus(hide) { hideStatus = hide; },
+      holdActive(until, entered) { activeHold = until; activeEntered = entered; },
+      holdConnect(until, entered, finished) { connectHold = until; connectEntered = entered; connectFinished = finished; },
+      holdStatus(until, entered) { statusHold = until; statusEntered = entered; },
+      holdIntegrationReload(until, entered) { reloadHold = until; reloadEntered = entered; },
+      seedConnection(connection) { connections.push(connection); },
+      removeConnections() { connections.length = 0; },
+    },
+  };
 }
 
 const FOREIGN_PROVIDER: ProviderInfo = { id: PROVIDER_ID, name: "Another provider", activation: "auto", package: "another-package" };
@@ -147,13 +306,16 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   let offersFail = false;
   let contextReadsFail = false;
   let failedWriteKey: string | undefined;
+  let failedReadKey: string | undefined;
   const heldWrites = new Map<string, Promise<void>>();
+  const heldReads = new Map<string, Promise<void>>();
 
   const register = (name: string): Registration => {
     if (name === options.rejectRegistration) throw new Error(`The ${name} registration failed`);
     registrations.push(name);
-    return { dispose: async () => { disposed.push(name); } };
+    return { dispose: async () => { options.onDispose?.(name); disposed.push(name); } };
   };
+  const integration = createIntegrationFake(register, options.sharedConnections ?? []);
 
   const permission: PluginContext["permission"] = {
     assert: async () => {},
@@ -165,6 +327,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     location: options.workspaceID === undefined
       ? { directory: options.directory }
       : { directory: options.directory, workspaceID: options.workspaceID },
+    ...(options.withoutIntegration ? {} : { integration: integration.api }),
     provider: {
       transform: async (callback: TransformCallback) => {
         transformCallback = callback;
@@ -200,7 +363,8 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     permission,
     storage: {
       get: async (key) => {
-        if (key === options.failGetKey) throw new Error("The storage read failed.");
+        await heldReads.get(key);
+        if (key === options.failGetKey || key === failedReadKey) throw new Error("The storage read failed.");
         return storage.get(key);
       },
       set: async (key, value) => {
@@ -229,6 +393,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     disposed,
     subscriptions,
     permission,
+    integration: integration.inspection,
     reloadCount: () => reloads,
     reloadOffers: () => lastReloadOffers,
     failReloads(fail) { reloadsFail = fail; },
@@ -257,6 +422,8 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     setStoredRecords(sessionID, records) { storedRecords.set(sessionID, records); },
     failContextReads(fail) { contextReadsFail = fail; },
     failWrites(key) { failedWriteKey = key; },
+    failReads(key) { failedReadKey = key; },
+    holdReads(key, until) { heldReads.set(key, until); },
     holdWrites(key, until) { heldWrites.set(key, until); },
   };
 }

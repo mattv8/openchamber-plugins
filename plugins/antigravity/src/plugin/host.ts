@@ -71,11 +71,32 @@ type SessionHooks = {
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Cleanup = () => Promise<void> | void;
 
+export type ConnectionStatus = { readonly status: "needs_auth"; readonly message: string; readonly url?: string };
+export type ConnectionInfo =
+  | { readonly type: "credential"; readonly id: string; readonly label: string; readonly method: "key" | "oauth" | "external"; readonly status?: ConnectionStatus }
+  | { readonly type: "env"; readonly name: string; readonly status?: ConnectionStatus };
+
+export interface IntegrationEditor {
+  update(id: string, update: (integration: { id: string; name: string }) => void): void;
+  readonly method: {
+    update(input: { readonly integrationID: string; readonly method: { readonly id: string; readonly type: "external"; readonly label: string } }): void;
+  };
+}
+
 export interface PluginContext {
   readonly location: { readonly directory: string; readonly workspaceID?: string };
   readonly provider: {
     transform(callback: (editor: ProviderEditor) => void): Promise<Registration>;
     reload(): Promise<void>;
+  };
+  readonly integration?: {
+    transform(callback: (editor: IntegrationEditor) => void): Promise<Registration>;
+    reload(): Promise<void>;
+    readonly connect: { external(input: { readonly integrationID: string; readonly methodID: string }): Promise<void> };
+    readonly connection: {
+      active(integrationID: string): Promise<ConnectionInfo | undefined>;
+      status(input: { readonly integrationID: string; readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }): Promise<void>;
+    };
   };
   readonly aisdk: {
     hook(name: "sdk", callback: (input: { readonly model: ModelInfo; readonly package: string; readonly options: Record<string, unknown>; sdk?: { languageModel(id: string): LanguageModelV3 } }) => Promise<void> | void, options?: { readonly providerID?: string }): Promise<Registration>;

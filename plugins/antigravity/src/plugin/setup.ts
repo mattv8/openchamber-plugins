@@ -8,8 +8,9 @@ import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
 import { createPermissionBridge } from "./permission-bridge.js";
+import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
-import { DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
+import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
 import { createInputRegistry, createOutbox, firstSubmittedText, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
 
@@ -56,7 +57,7 @@ interface Discovery {
   stop(): void;
 }
 
-type RegistrationStep = () => Promise<Registration>;
+type RegistrationStep = () => Promise<Registration | undefined>;
 
 function sameModels(left: readonly AgentModel[], right: readonly AgentModel[]): boolean {
   return left.length === right.length
@@ -68,9 +69,10 @@ async function saveModels(ctx: PluginContext, models: readonly AgentModel[]): Pr
   await ctx.provider.reload();
 }
 
-function createModelSink(ctx: PluginContext, state: ProviderState, warn: PluginRuntime["warn"]): (models: readonly AgentModel[]) => void {
+function createModelSink(ctx: PluginContext, state: ProviderState, warn: PluginRuntime["warn"], connection: ProviderConnection): (models: readonly AgentModel[]) => void {
   return (models) => {
     // A list that arrives after another plugin took the provider is not this plugin's to store.
+    if (state.owned && models.length > 0) void connection.signedIn();
     if (!state.owned || sameModels(models, state.models)) return;
     state.models = models;
     state.groups = groupModels(models);
@@ -121,9 +123,16 @@ function carriedTokens(state: ProviderState, inputs: InputState, sessionID: stri
   return reportedContextTokens({ used: inputs.context.last(sessionID), output: 0, thought: 0, window: capWindow(state.offeredWindows.values(), undefined) });
 }
 
-function createModelRun(layer: SessionLayer, state: ProviderState, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, modelID: string): SessionLayer["run"] {
+function reportAuthFailure(error: unknown, connection: ProviderConnection): void {
+  if (error instanceof AgentFailure && error.reason === "auth-required") void connection.signInNeeded(error.message);
+}
+
+function createModelRun(layer: SessionLayer, state: ProviderState, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, modelID: string, connection: ProviderConnection): SessionLayer["run"] {
   return async (request, observer, signal) => {
-    const turn = await layer.run(request, observer, signal);
+    const turn = await layer.run(request, observer, signal).catch((error: unknown) => {
+      reportAuthFailure(error, connection);
+      throw error;
+    });
     if (turn.contextWindow !== undefined) void saveWindow(modelID, turn.contextWindow);
     if (turn.contextTokens !== undefined) inputs.context.note(request.sessionID, turn.contextTokens);
     const contextTokens = reportedContextTokens({
@@ -166,13 +175,13 @@ async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: rea
   }
 }
 
-function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>): RegistrationStep[] {
+function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, connection: ProviderConnection): RegistrationStep[] {
   return [
     () => ctx.aisdk.hook("sdk", (input) => {
       if (!state.owned || input.package !== SDK_PACKAGE) return;
       input.sdk = {
         languageModel: (modelID) => createLanguageModel(modelID, {
-          run: createModelRun(layer, state, inputs, saveWindow, modelID),
+          run: createModelRun(layer, state, inputs, saveWindow, modelID, connection),
           carriedContextTokens: (sessionID) => carriedTokens(state, inputs, sessionID),
           directory: ctx.location.directory,
           groups: () => state.groups,
@@ -256,11 +265,15 @@ async function disposeAll(registrations: readonly Registration[]): Promise<void>
 }
 
 // Registers one step at a time, so a failure disposes exactly the registrations already made.
-async function registerInOrder(steps: readonly RegistrationStep[]): Promise<Registration[]> {
+async function registerInOrder(steps: readonly RegistrationStep[], beforeRollback: () => void): Promise<Registration[]> {
   const made: Registration[] = [];
   try {
-    for (const step of steps) made.push(await step());
+    for (const step of steps) {
+      const registration = await step();
+      if (registration) made.push(registration);
+    }
   } catch (error: unknown) {
+    beforeRollback();
     await disposeAll(made);
     throw error;
   }
@@ -275,14 +288,17 @@ async function listWhileOwned(layer: SessionLayer, state: ProviderState): Promis
   return state.owned ? models : [];
 }
 
-function createDiscovery(layer: SessionLayer, state: ProviderState, runtime: PluginRuntime): Discovery {
+function createDiscovery(layer: SessionLayer, state: ProviderState, runtime: PluginRuntime, connection: ProviderConnection): Discovery {
   let running: ModelDiscovery | undefined;
   let stopped = false;
   return {
     startOnce: () => {
       if (stopped || running !== undefined) return;
       running = startModelDiscovery({
-        listModels: () => listWhileOwned(layer, state),
+        listModels: () => listWhileOwned(layer, state).catch((error: unknown) => {
+          reportAuthFailure(error, connection);
+          throw error;
+        }),
         warn: runtime.warn,
         ...(runtime.discoveryDelaysMs === undefined ? {} : { delaysMs: runtime.discoveryDelaysMs }),
       });
@@ -306,22 +322,25 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
   const models = parseCachedModels(await ctx.storage.get(MODELS_KEY));
   const windows = parseStoredWindows(await ctx.storage.get(WINDOWS_KEY).catch(() => undefined));
   const state: ProviderState = { models, groups: groupModels(models), windows, offeredWindows: new Map(), owned: false };
+  const connection = createProviderConnection({ integration: ctx.integration, storage: ctx.storage, warn: runtime.warn, isOwned: () => state.owned });
   const binary = (): string | undefined => resolveBinary(runtime);
   const layer = createSessionLayer({
     directory: ctx.location.directory,
     connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission }),
     askPermission: createPermissionBridge(ctx.permission),
     store: createConversationStore(ctx.storage),
-    onModels: createModelSink(ctx, state, runtime.warn),
+    onModels: createModelSink(ctx, state, runtime.warn, connection),
   });
   const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker() };
-  const discovery = createDiscovery(layer, state, runtime);
+  const discovery = createDiscovery(layer, state, runtime, connection);
   const saveWindow = createWindowSink(ctx, state, runtime.warn);
 
   let registrations: Registration[];
   try {
     registrations = await registerInOrder([
+      () => connection.register(),
       () => ctx.provider.transform((editor) => {
+        const wasOwned = state.owned;
         try {
           const hasBinary = binary() !== undefined;
           offerProvider(editor, state, hasBinary);
@@ -333,15 +352,22 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
           state.offeredWindows = new Map();
           runtime.warn(LOG_PREFIX + OFFER_FAILED_MESSAGE);
         }
+        if (wasOwned !== state.owned) {
+          void connection.ownershipChanged().then(() => {
+            if (state.owned && state.groups.length > 0) return connection.signedIn();
+          });
+        }
       }),
-      ...registerHooks(ctx, state, layer, inputs, saveWindow),
-    ]);
+      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection),
+    ], () => connection.close());
   } catch (error: unknown) {
+    connection.close();
     await closeLayer(layer, runtime.warn);
     throw error;
   }
   const stopWatching = watchDeletedSessions(ctx, layer, inputs);
   return once(async () => {
+    connection.close();
     discovery.stop();
     stopWatching();
     await disposeAll(registrations);
