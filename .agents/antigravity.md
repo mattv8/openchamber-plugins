@@ -37,9 +37,22 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - Paths inside the project are shown relative to it.
 - The "Ran N commands" header above the rows belongs to OpenChamber. An extension cannot change it.
 
+## Provider connection
+
+- The plugin registers an OpenCode integration under the provider's id with one `external` method and creates the connection itself (`provider-connection.ts`). That gives the Providers card its status. Without an integration OpenChamber shows no badge, an API key form that cannot work, and no models.
+- An integration hides an `activation: "auto"` provider until a connection exists. Every failure path therefore withdraws the integration: the transform registers nothing and `integration.reload()` runs once, which leaves the provider usable. Keep that path when changing this code.
+- Evidence of sign-in is a non-empty model list, never the CLI's presence.
+- Connecting is serialized by a mutex on `globalThis`. OpenCode runs one plugin instance per project location in one process, a second `connect.external` creates a second account ("Accounts: 2"), plugin storage cannot elect a single writer, and the plugin API cannot delete a credential.
+- Storage key `providerConnected` records that a connection existed. No connection with the flag set means the user removed the account, and the plugin does not connect again.
+- The stored credential is `{ type: "external", methodID }`, with no secret. The terms boundary above is unchanged.
+- `needs_auth` does not survive an OpenCode restart, and OpenChamber 2.8.2 does not refresh an open Providers view on a status-only change.
+- A `connect.external` call that does not settle within its deadline withdraws the integration in every plugin instance for the life of the process, because a late commit could otherwise become a second account. A slow read withdraws only the instance that made it.
+- Each plugin instance clears the `needs_auth` it reported. Evidence of sign-in in one instance asks every live instance to clear its own.
+- Two limits are accepted. If the `providerConnected` write keeps failing, the user removes the account and OpenCode restarts, the plugin connects once more. If clearing `needs_auth` is rejected, the card keeps "Sign in again" until the CLI next lists its models.
+
 ## Manifest
 
-- `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page, no Settings card and no service process.
+- `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page and no service process.
 - `engines.openchamber` is `>=2.8.1`. The host test covers 2.8.2.
 
 ## Unverified against the real CLI
@@ -50,3 +63,4 @@ No turn has run against a working Antigravity account. The stand-in encodes thes
 - the shape of its permission requests, and what cancel does while one is open;
 - whether `usage_update` arrives on every turn;
 - anything on Windows.
+- the provider connection in an OpenCode that OpenChamber did not start, and in a remote workspace.

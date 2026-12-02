@@ -111,6 +111,10 @@ Pick a model under **Google Antigravity** in the model picker. The list comes fr
 
 <img src=".github/screenshots/antigravity-models.png" width="648" alt="The model picker filtered to Google Antigravity: Gemini 4 Neon, Carbon and Hydrogen, three Orchestrator models, Claude Opus 5.5 and Claude Sonnet 5.5">
 
+Orchestrator entries pair two models. The planner named in brackets plans and reviews the work, and Gemini 4 Hydrogen carries out the searches, edits and test runs. They have no effort levels.
+
+**Settings → Providers** shows a Google Antigravity card that reads **Connected** once the CLI has listed its models. The account there is a reference to the CLI's own sign-in; the plugin stores no key.
+
 The picker shows each model's context size as the CLI reports it. A model the CLI has not answered with yet shows 1M. The Work Status panel shows how full the CLI's context is, up to about three quarters of the window. The plugin stops the reading there because OpenCode would otherwise compact the session, and compacting cannot shrink the CLI's own context. Until the CLI reports a fill for a session, the reading stays near 0%.
 
 The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read**, **Edit** and **Shell**, each with the file or command it worked on. The header above the rows counts every call as a command. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use. A rule set to ask shows a prompt, and the CLI waits for your answer.
@@ -134,5 +138,5 @@ Open **Settings → Extensions**, choose the plugin's card, and choose **Remove*
 - **"package.json is invalid."** The Git URL is missing `#git-graph` or `#antigravity` at the end.
 - **No Git section in Work Status.** Open a session in a project. The section is hidden when no project is open.
 - **No GitHub names or avatars on hover cards.** Run `gh auth login` on the computer that runs OpenChamber, or check that the repository is public.
-- **Google Antigravity is not in the model picker.** Run `agy` in a terminal and fix what it reports, then restart OpenChamber. The [plugin's troubleshooting list](plugins/antigravity/README.md#troubleshooting) explains each error message.
+- **Google Antigravity is not in the model picker.** Run `agy` in a terminal and fix what it reports, then restart OpenChamber. If you removed its account in **Settings → Providers**, choose **Connect provider** there and connect Google Antigravity again. The [plugin's troubleshooting list](plugins/antigravity/README.md#troubleshooting) explains each error message.
 
