@@ -3,7 +3,7 @@
  * Prompt keywords: [tool], [edit], [fail-tool], [open-tool],
  * [permission:<kind>], [permission-no-once], [slow], [ignore-cancel],
  * [permission-withdraw], [permission-then-die], [bad-number], [bad-usage],
- * [die], [spawn-child]. Other text is echoed with the current model.
+ * [die], [spawn-child], [usage:<used>/<size>], [no-usage]. Other text is echoed with the current model.
  * FAKE_AGY_LOG receives request records and startup argument/environment names.
  * FAKE_AGY_STATE persists known session ids across processes.
  * FAKE_AGY_MODE selects silent-init, exit-init, auth-init, silent-new, or close-stdout.
@@ -115,7 +115,8 @@ const agent = (connection: AgentSideConnection): Agent => {
     }
     await update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } });
     await message(sessionId, `echo: ${text} model: ${selected.get(sessionId) ?? models.currentModelId}`);
-    await update(sessionId, { sessionUpdate: "usage_update", used: 1234, size: 1_000_000 });
+    const usage = text.match(/\[usage:(-?\d+(?:\.\d+)?)\/(\d+)\]/);
+    if (!text.includes("[no-usage]")) await update(sessionId, { sessionUpdate: "usage_update", used: usage ? Number(usage[1]) : 1234, size: usage ? Number(usage[2]) : 1_000_000 });
     return { stopReason: "end_turn" as const, usage: { totalTokens: 15, inputTokens: 10, outputTokens: 5, thoughtTokens: 2 } };
   }
   return {

@@ -4,6 +4,7 @@ import { readdir, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { parseManifestJson } from '@openchamber/sdk/schemas';
 import ts from 'typescript';
+import { TOOL_NAMES } from '../plugins/antigravity/src/plugin/tool-name.js';
 
 const plugin = resolve(import.meta.dir, '../plugins/antigravity');
 const logoLimit = 1024 * 1024;
@@ -22,6 +23,7 @@ export const antigravityManifest = () => {
         panel: { id: string; name: string; icon: string };
         opencodePlugin: string;
         providerLogos: { antigravity: string };
+        tools: { match: string; name: string; icon: string; subtitle: string; output: string; language?: string }[];
       };
     },
   };
@@ -34,6 +36,9 @@ export const assertAntigravityManifest = async (manifest: unknown): Promise<void
   if (!result.ok) throw new Error(`Invalid Antigravity manifest: ${result.code}: ${result.message}`);
   const contributes = result.manifest.contributes;
   if (!('opencodePlugin' in contributes) || !('providerLogos' in contributes)) throw new Error('Missing Antigravity contributions');
+  const matchList = contributes.tools?.map((rule) => rule.match) ?? [];
+  const matches = new Set(matchList);
+  if (matchList.length !== TOOL_NAMES.length || matches.size !== TOOL_NAMES.length || TOOL_NAMES.some((name) => !matches.has(name))) throw new Error('Invalid Antigravity tool matches');
 };
 
 const assertLiteralModuleCalls = (source: string): void => {

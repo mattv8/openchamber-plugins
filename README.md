@@ -114,9 +114,9 @@ Pick a model under **Google Antigravity** in the model picker. The list comes fr
 
 <img src=".github/screenshots/antigravity-models.png" width="648" alt="The model picker filtered to Google Antigravity: Gemini 4 Neon, Carbon and Hydrogen, three Orchestrator models, Claude Opus 5.5 and Claude Sonnet 5.5">
 
-The picker shows a context size of 1B for every Antigravity model, and the Work Status panel shows the context as 0%. The CLI keeps its own context. The plugin reports that large number so OpenCode does not compact the session on its own.
+The picker shows each model's context size as the CLI reports it. A model the CLI has not answered with yet shows 1M. The Work Status panel shows how full the CLI's context is, up to about three quarters of the window. The plugin stops the reading there because OpenCode would otherwise compact the session, and compacting cannot shrink the CLI's own context. Until the CLI reports a fill for a session, the reading stays near 0%.
 
-The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read file**, **Write file** and **Run command**. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use. A rule set to ask shows a prompt, and the CLI waits for your answer.
+The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read**, **Edit** and **Shell**, each with the file or command it worked on. The header above the rows counts every call as a command. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use. A rule set to ask shows a prompt, and the CLI waits for your answer.
 
 <img src=".github/screenshots/antigravity-permission.png" width="759" alt="A permission prompt asking to run bun test tests/parse.test.ts, with Deny, Always and Allow once">
 

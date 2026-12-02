@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CONTEXT_LIMIT, groupModels, parseCachedModels, resolveSlug, toModelInfo } from "../src/plugin/catalog.js";
+import { groupModels, parseCachedModels, resolveSlug, toModelInfo } from "../src/plugin/catalog.js";
 
 test("groups effort variants and preserves other names and duplicates", () => {
   const models = [
@@ -12,10 +12,9 @@ test("groups effort variants and preserves other names and duplicates", () => {
   expect(groups[0]?.variants.map((variant) => variant.id)).toEqual(["low", "medium", "high", "xhigh"]);
   expect(groups.slice(1, 4).map((group) => group.name)).toEqual(["Orchestrator (Neon)", "Orchestrator (Carbon)", "Orchestrator (Argon)"]);
   expect(groups[5]?.id).toBe("special");
-  expect(toModelInfo(groups[0]!).variants).toHaveLength(4);
-  expect(toModelInfo(groups[0]!).limit.context).toBe(CONTEXT_LIMIT);
-  expect(CONTEXT_LIMIT).toBe(1_000_000_000);
-  expect(toModelInfo(groups[1]!).variants).toEqual([]);
+  expect(toModelInfo(groups[0]!, 123_456).variants).toHaveLength(4);
+  expect(toModelInfo(groups[0]!, 123_456).limit.context).toBe(123_456);
+  expect(toModelInfo(groups[1]!, 1_000_000).variants).toEqual([]);
   expect(resolveSlug(groups, "neon", { slug: "neon-low", effort: "high" })).toBe("neon-low");
   expect(resolveSlug(groups, "neon", { effort: "medium" })).toBe("neon-medium");
   expect(resolveSlug(groups, "neon", undefined)).toBe("neon-high");

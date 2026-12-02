@@ -59,6 +59,9 @@ export interface FakeContext {
   readonly subscriptions: readonly string[];
   readonly permission: PluginContext["permission"];
   reloadCount(): number;
+  reloadOffers(): ProviderAdd[];
+  failReloads(fail: boolean): void;
+  failOffers(fail: boolean): void;
   /** Runs the provider transform as the host does when it builds its catalog, after setup; returns the records it added. */
   runTransform(foreignRecord?: boolean): ProviderAdd[];
   fireAiSdk(input: AiSdkInput): Promise<AiSdkInput>;
@@ -78,6 +81,8 @@ export interface FakeContextOptions {
   readonly directory: string;
   readonly workspaceID?: string;
   readonly seed?: Readonly<Record<string, StorageValue>>;
+  readonly sharedStorage?: Map<string, StorageValue>;
+  readonly replayOnReload?: boolean;
   /** The registration with this name rejects, named like `session:retry` or `transform`. */
   readonly rejectRegistration?: string;
   /** `storage.remove` for this key never settles. */
@@ -127,7 +132,7 @@ function createEventFeed() {
 }
 
 export function createFakeContext(options: FakeContextOptions): FakeContext {
-  const storage = new Map<string, StorageValue>(Object.entries(options.seed ?? {}));
+  const storage = options.sharedStorage ?? new Map<string, StorageValue>(Object.entries(options.seed ?? {}));
   const registrations: string[] = [];
   const disposed: string[] = [];
   const subscriptions: string[] = [];
@@ -137,6 +142,9 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   let transformCallback: TransformCallback | undefined;
   let aiSdkCallback: AiSdkCallback | undefined;
   let reloads = 0;
+  let lastReloadOffers: ProviderAdd[] = [];
+  let reloadsFail = false;
+  let offersFail = false;
   let contextReadsFail = false;
   let failedWriteKey: string | undefined;
   const heldWrites = new Map<string, Promise<void>>();
@@ -162,7 +170,14 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
         transformCallback = callback;
         return register("transform");
       },
-      reload: async () => { reloads += 1; },
+      reload: async () => {
+        reloads += 1;
+        if (reloadsFail) throw new Error("The reload failed.");
+        if (options.replayOnReload) {
+          lastReloadOffers = [];
+          transformCallback?.(createEditor(false, lastReloadOffers));
+        }
+      },
     },
     aisdk: {
       hook: async (_name, callback) => {
@@ -215,10 +230,14 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     subscriptions,
     permission,
     reloadCount: () => reloads,
+    reloadOffers: () => lastReloadOffers,
+    failReloads(fail) { reloadsFail = fail; },
+    failOffers(fail) { offersFail = fail; },
     runTransform(foreignRecord = false) {
       if (!transformCallback) throw new Error("The plugin did not register a provider transform");
       const added: ProviderAdd[] = [];
-      transformCallback(createEditor(foreignRecord, added));
+      const editor = createEditor(foreignRecord, added);
+      transformCallback(offersFail ? { ...editor, add: () => { throw new Error("The offer failed."); } } : editor);
       return added;
     },
     async fireAiSdk(input) {

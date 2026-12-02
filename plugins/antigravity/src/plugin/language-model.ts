@@ -1,7 +1,8 @@
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
+import { isAbsolute, relative, sep } from "node:path";
 import { PROVIDER_ID, resolveSlug } from "./catalog.js";
 import type { ModelGroup } from "./catalog.js";
-import { normalizeToolName } from "./tool-name.js";
+import { toolNameForKind } from "./tool-name.js";
 import { TurnDeclined } from "./types.js";
 import type { AgentUpdate, SessionLayer, SubmittedInput, ToolCallReport, TurnResult } from "./types.js";
 
@@ -19,8 +20,17 @@ const CUT_NOTICE = `[Output cut at ${TOOL_RESULT_LIMIT.toLocaleString("en-US")} 
 const DIFF_CONTEXT_LINES = 3;
 const FINAL_NEWLINE_ADDED = "(final newline added)";
 const FINAL_NEWLINE_REMOVED = "(final newline removed)";
+const TOOL_SUMMARY_LIMIT = 500;
+const TOOL_SUMMARY_SOURCE_LIMIT = 4_000;
+const LINE_BREAK = /[\n\r\u2028\u2029]/;
+const PATH_KINDS = new Set(["read", "edit", "delete", "move", "search"]);
+const REDUNDANT_TITLES: Readonly<Record<string, readonly string[]>> = {
+  think: ["think", "thinking"], switch_mode: ["switch mode", "switching mode"], other: ["tool", "other"],
+};
 
 export interface Dependencies {
+  readonly directory?: string;
+  readonly carriedContextTokens?: (sessionID: string) => number | undefined;
   readonly run: SessionLayer["run"];
   readonly groups: () => readonly ModelGroup[];
   /** The submitted input offered for this session under this token; undefined when missing, unknown, taken, or offered for another session. */
@@ -91,13 +101,13 @@ function writeLines(writer: ResultWriter, text: string, start: number, end: numb
   }
 }
 
-function writeDiff(writer: ResultWriter, path: string, oldText: string | null, newText: string): void {
+function writeDiff(writer: ResultWriter, path: string, oldText: string | null, newText: string, directory: string | undefined): void {
   if (oldText === null) {
-    writer.line(`Created ${path}`);
+    writer.line(`Created ${displayPath(path, directory)}`);
     writer.line(newText);
     return;
   }
-  writer.line(`--- ${path}`);
+  writer.line(`--- ${displayPath(path, directory)}`);
   if (oldText === newText) {
     writer.line("(no changes)");
     return;
@@ -149,15 +159,15 @@ function writeDiff(writer: ResultWriter, path: string, oldText: string | null, n
   if (oldHasNewline !== newHasNewline) writer.line(newHasNewline ? FINAL_NEWLINE_ADDED : FINAL_NEWLINE_REMOVED);
 }
 
-export function formatToolResult(call: RenderedCall, status: ResultStatus): string {
+export function formatToolResult(call: RenderedCall, status: ResultStatus, directory?: string): string {
   const writer = createResultWriter();
-  const title = call.title || call.toolName;
+  const title = call.title || call.name || call.toolName;
   const suffix = status === "failed" ? " (failed)" : status === "incomplete" ? " (stopped when the turn ended)" : "";
   writer.line(title.slice(0, TOOL_RESULT_LIMIT + 1) + suffix);
-  return formatToolBody(writer, call, title);
+  return formatToolBody(writer, call, title, directory);
 }
 
-function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string): string {
+function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string, directory: string | undefined): string {
   if (call.kind === "execute" && typeof call.rawInput === "object" && call.rawInput !== null && "command" in call.rawInput) {
     const raw = call.rawInput.command;
     let command = typeof raw === "string" ? raw : "";
@@ -172,7 +182,7 @@ function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string)
   for (const location of call.locations ?? []) {
     if (writer.full) break;
     const hasDiff = call.content?.some((content) => content.type === "diff" && content.path === location.path);
-    if (!hasDiff) writer.line(location.line === undefined ? location.path : `${location.path}:${location.line}`);
+    if (!hasDiff) writer.line(location.line === undefined ? displayPath(location.path, directory) : `${displayPath(location.path, directory)}:${location.line}`);
   }
   for (const content of call.content ?? []) {
     if (writer.full) break;
@@ -180,7 +190,7 @@ function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string)
   }
   for (const diff of call.content ?? []) {
     if (writer.full) break;
-    if (diff.type === "diff") writeDiff(writer, diff.path, diff.oldText, diff.newText);
+    if (diff.type === "diff") writeDiff(writer, diff.path, diff.oldText, diff.newText, directory);
   }
   return writer.result();
 }
@@ -190,8 +200,40 @@ export interface Renderer {
   end(): LanguageModelV3StreamPart[];
 }
 
-export function createRenderer(): Renderer {
-  const calls = new Map<string, { report: RenderedCall; settled: boolean }>();
+function displayPath(path: string, directory: string | undefined): string {
+  if (!directory || !isAbsolute(path)) return path;
+  const candidate = relative(directory, path);
+  if (isAbsolute(candidate) || candidate === ".." || candidate.startsWith(`..${sep}`)) return path;
+  return candidate || ".";
+}
+
+function oneLine(text: string): string {
+  const collapsed = text.slice(0, TOOL_SUMMARY_SOURCE_LIMIT).replace(/\\\r?\n/g, "\n").replace(/\s+/g, (run) => LINE_BREAK.test(run) ? " " : run);
+  return collapsed.trim().slice(0, TOOL_SUMMARY_LIMIT);
+}
+
+function toolSummary(call: ToolCallReport, directory: string | undefined): string {
+  let summary = "";
+  if (call.kind === "execute" && typeof call.rawInput === "object" && call.rawInput !== null && "command" in call.rawInput) {
+    const command = call.rawInput.command;
+    if (typeof command === "string") summary = oneLine(command);
+    else if (Array.isArray(command) && command.every((item: unknown) => typeof item === "string")) summary = oneLine(command.join(" "));
+  } else if (call.kind && PATH_KINDS.has(call.kind)) {
+    const location = call.locations?.[0];
+    if (location?.path) {
+      const path = displayPath(location.path, directory);
+      summary = oneLine(location.line === undefined ? path : `${path}:${location.line}`);
+    }
+  }
+  const title = oneLine(call.title ?? "");
+  summary = summary || title || oneLine(call.name ?? "");
+  const kind = toolNameForKind(call.kind).slice("antigravity_".length);
+  if (title && summary === title && REDUNDANT_TITLES[kind]?.includes(title.toLowerCase().replace(/[.…:]+$/u, "").trim())) summary = "";
+  return summary;
+}
+
+export function createRenderer(directory?: string): Renderer {
+  const calls = new Map<string, { report: ToolCallReport; settled: boolean }>();
   let current: { type: "text" | "reasoning"; id: string } | undefined;
   let textCount = 0;
   let reasoningCount = 0;
@@ -201,13 +243,12 @@ export function createRenderer(): Renderer {
     current = undefined;
     return [part];
   };
-  const settle = (entry: { report: RenderedCall; settled: boolean }, status: ResultStatus): LanguageModelV3StreamPart[] => {
-    const call = entry.report;
-    const raw = call.rawInput ?? {};
-    const input = typeof raw === "object" && raw !== null && !Array.isArray(raw) && (Object.getPrototypeOf(raw) === Object.prototype || Object.getPrototypeOf(raw) === null) ? raw : { input: raw };
+  const settle = (entry: { report: ToolCallReport; settled: boolean }, status: ResultStatus): LanguageModelV3StreamPart[] => {
+    const call: RenderedCall = { ...entry.report, toolName: toolNameForKind(entry.report.kind) };
+    const input = { summary: toolSummary(call, directory), ...(call.name === undefined ? {} : { tool: call.name }), ...(call.rawInput === undefined ? {} : { arguments: call.rawInput }) };
     const parts: LanguageModelV3StreamPart[] = [...close(),
       { type: "tool-call", toolCallId: call.toolCallId, toolName: call.toolName, input: JSON.stringify(input), providerExecuted: true },
-      { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, result: formatToolResult(call, status), isError: status !== "completed" }];
+      { type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, result: formatToolResult(call, status, directory), isError: status !== "completed" }];
     entry.settled = true;
     return parts;
   };
@@ -228,10 +269,10 @@ export function createRenderer(): Renderer {
       const report = update.call;
       let entry = calls.get(report.toolCallId);
       if (!entry) {
-        entry = { report: { ...report, toolName: normalizeToolName(report) }, settled: false };
+        entry = { report, settled: false };
         calls.set(report.toolCallId, entry);
       } else if (!entry.settled) {
-        entry.report = { ...entry.report, ...report, toolName: entry.report.toolName };
+        entry.report = { ...entry.report, ...report };
       }
       if (entry.settled) return [];
       return report.status === "completed" || report.status === "failed" ? settle(entry, report.status) : [];
@@ -271,7 +312,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const token = settings?.[INPUT_OPTION];
       const input = dependencies.takeInput(typeof token === "string" ? token : undefined, sessionID);
       if (!input?.parts.length) {
-        const turn: TurnResult = { stopReason: "no_user_input", usage: undefined, contextTokens: undefined };
+        const turn: TurnResult = { stopReason: "no_user_input", usage: undefined, contextTokens: dependencies.carriedContextTokens?.(sessionID) };
         return { stream: new ReadableStream<LanguageModelV3StreamPart>({
           start(controller) {
             controller.enqueue({ type: "stream-start", warnings: [] });
@@ -288,7 +329,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const resolved = resolveSlug(dependencies.groups(), modelID, { ...(slug === undefined ? {} : { slug }), ...(effort === undefined ? {} : { effort }) }) ?? slug ?? modelID;
       const abort = new AbortController();
       const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
-      const renderer = createRenderer();
+      const renderer = createRenderer(dependencies.directory);
       let cancelled = false;
       let ended = false;
       const stream = new ReadableStream<LanguageModelV3StreamPart>({
@@ -340,7 +381,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
               emit(renderer.end());
               if (error instanceof TurnDeclined) {
                 emit([{ type: "text-start", id: "declined-notice" }, { type: "text-delta", id: "declined-notice", delta: DECLINED_NOTICE }, { type: "text-end", id: "declined-notice" }]);
-                finish({ stopReason: "permission_declined", usage: undefined, contextTokens: undefined });
+                finish({ stopReason: "permission_declined", usage: undefined, contextTokens: dependencies.carriedContextTokens?.(sessionID) });
               } else {
                 fail(error);
               }

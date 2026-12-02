@@ -266,9 +266,12 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
     },
     prompt: async ({ sessionId, parts, onUpdate, signal }) => {
       let contextTokens: number | undefined;
+      let contextWindow: number | undefined;
       const listener = (update: SessionUpdate): void => {
-        if (update.sessionUpdate === "usage_update") contextTokens = update.used;
-        else {
+        if (update.sessionUpdate === "usage_update") {
+          contextTokens = Math.max(0, Math.floor(update.used));
+          contextWindow = update.size;
+        } else {
           const mapped = toUpdate(update);
           if (mapped) onUpdate(mapped);
         }
@@ -286,7 +289,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
         const usage = typeof output === "number" && Number.isFinite(output)
           ? { output, thought: typeof thought === "number" && Number.isFinite(thought) ? thought : 0 }
           : undefined;
-        return { stopReason: result.stopReason, usage, contextTokens };
+        return { stopReason: result.stopReason, usage, contextTokens, ...(contextWindow === undefined ? {} : { contextWindow }) };
       } finally {
         signal.removeEventListener("abort", cancel);
         if (listeners.get(sessionId) === listener) listeners.delete(sessionId);

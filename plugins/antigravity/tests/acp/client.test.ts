@@ -22,6 +22,7 @@ test("streams a turn through an ACP child", async () => {
     expect(updates.filter((update) => update.kind === "tool-call-update")[0]).toEqual({ kind: "tool-call-update", call: { toolCallId: "call-1", status: "in_progress", rawInput: { path: "/repo/a" } } });
     expect(updates.some((update) => update.kind === "thought")).toBe(true);
     expect(result.contextTokens).toBe(1234);
+    expect(result.contextWindow).toBe(1_000_000);
     expect(result.usage).toEqual({ output: 5, thought: 2 });
     const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
     expect(records.some((record: { method: string }) => record.method === "session/set_model")).toBe(true);
@@ -35,6 +36,19 @@ test("streams a turn through an ACP child", async () => {
     await agent.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("returns the last usage size and clamps usage, or leaves it absent", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    const prompt = (text: string) => agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text }], onUpdate: () => {}, signal: new AbortController().signal });
+    expect(await prompt("[usage:-3/100000]")).toMatchObject({ contextTokens: 0, contextWindow: 100_000 });
+    expect(await prompt("[usage:3.9/200000]")).toMatchObject({ contextTokens: 3, contextWindow: 200_000 });
+    const result = await prompt("[no-usage]");
+    expect(result.contextTokens).toBeUndefined();
+    expect(result.contextWindow).toBeUndefined();
+  } finally { await agent.close(); }
 });
 
 test("classifies an unresolved binary", async () => {

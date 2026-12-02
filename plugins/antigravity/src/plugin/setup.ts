@@ -3,6 +3,7 @@ import { startAgent } from "./acp/client.js";
 import { createSessionLayer } from "./acp/session.js";
 import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
 import { createConversationStore } from "./conversation-store.js";
+import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
 import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
@@ -14,10 +15,15 @@ import { PLUGIN_VERSION } from "./version.js";
 
 const PLUGIN_ID = "openchamber.antigravity";
 const MODELS_KEY = "models";
+const WINDOWS_KEY = "contextWindows";
 const SESSION_DELETED = "session.deleted";
 const SAVE_FAILED_MESSAGE = "Could not save the Antigravity model list.";
+const SAVE_WINDOWS_FAILED_MESSAGE = "Could not save the Antigravity context windows.";
+const RELOAD_WINDOWS_FAILED_MESSAGE = "Could not reload the Antigravity provider.";
+const OFFER_FAILED_MESSAGE = "Could not offer the Antigravity provider.";
 const CLOSE_UNCONFIRMED_MESSAGE = "Could not confirm that the Antigravity CLI exited.";
 const HOOK_SCOPE = { providerID: PROVIDER_ID };
+let pendingWindowSave = Promise.resolve();
 
 export interface PluginRuntime {
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -32,6 +38,8 @@ export interface PluginRuntime {
 interface ProviderState {
   models: readonly AgentModel[];
   groups: readonly ModelGroup[];
+  windows: Map<string, number>;
+  offeredWindows: Map<string, number>;
   /** False while another plugin or a built-in provides `antigravity`; every hook then stays out of the way. */
   owned: boolean;
 }
@@ -40,6 +48,7 @@ interface ProviderState {
 interface InputState {
   readonly registry: InputRegistry;
   readonly outbox: Outbox;
+  readonly context: ReturnType<typeof createContextTracker>;
 }
 
 interface Discovery {
@@ -70,15 +79,61 @@ function createModelSink(ctx: PluginContext, state: ProviderState, warn: PluginR
 }
 
 function offerProvider(editor: ProviderEditor, state: ProviderState, hasBinary: boolean): void {
+  state.offeredWindows = new Map();
   // A replay never shows this plugin's own earlier record, so an existing one belongs to someone else.
   const takenByOthers = editor.get(PROVIDER_ID) !== undefined;
   const nothingToOffer = state.groups.length === 0 && !hasBinary;
   state.owned = !takenByOthers && !nothingToOffer;
   if (!state.owned) return;
+  const models = state.groups.map((group) => {
+    const window = state.windows.get(group.id) ?? DEFAULT_CONTEXT_WINDOW;
+    state.offeredWindows.set(group.id, window);
+    return toModelInfo(group, window);
+  });
   editor.add({
     info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE },
-    models: state.groups.map(toModelInfo),
+    models,
   });
+}
+
+function createWindowSink(ctx: PluginContext, state: ProviderState, warn: PluginRuntime["warn"]) {
+  const learned = new Set<string>();
+  return (modelID: string, window: number): Promise<void> => {
+    if (!state.owned || !isUsableWindow(window)) return Promise.resolve();
+    if (state.offeredWindows.has(modelID) && state.offeredWindows.get(modelID) !== window) {
+      void Promise.resolve().then(() => ctx.provider.reload()).catch(() => warn(LOG_PREFIX + RELOAD_WINDOWS_FAILED_MESSAGE));
+    }
+    if (state.windows.get(modelID) === window) return Promise.resolve();
+    state.windows.set(modelID, window);
+    learned.add(modelID);
+    // A never-settling write blocks later saves: racing it would allow a late write to overwrite them.
+    pendingWindowSave = pendingWindowSave.then(async () => {
+      const windows = parseStoredWindows(await ctx.storage.get(WINDOWS_KEY));
+      for (const [id, value] of windows) if (!learned.has(id)) state.windows.set(id, value);
+      windows.set(modelID, window);
+      await ctx.storage.set(WINDOWS_KEY, Object.fromEntries(windows));
+    }).catch(() => { warn(LOG_PREFIX + SAVE_WINDOWS_FAILED_MESSAGE); });
+    return pendingWindowSave;
+  };
+}
+
+function carriedTokens(state: ProviderState, inputs: InputState, sessionID: string): number {
+  return reportedContextTokens({ used: inputs.context.last(sessionID), output: 0, thought: 0, window: capWindow(state.offeredWindows.values(), undefined) });
+}
+
+function createModelRun(layer: SessionLayer, state: ProviderState, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, modelID: string): SessionLayer["run"] {
+  return async (request, observer, signal) => {
+    const turn = await layer.run(request, observer, signal);
+    if (turn.contextWindow !== undefined) void saveWindow(modelID, turn.contextWindow);
+    if (turn.contextTokens !== undefined) inputs.context.note(request.sessionID, turn.contextTokens);
+    const contextTokens = reportedContextTokens({
+      used: turn.contextTokens ?? inputs.context.last(request.sessionID),
+      output: turn.usage?.output ?? 0,
+      thought: turn.usage?.thought ?? 0,
+      window: capWindow(state.offeredWindows.values(), turn.contextWindow),
+    });
+    return { ...turn, contextTokens };
+  };
 }
 
 // The host's session reads can fail; a failed read yields no stored records, which fails closed.
@@ -111,13 +166,15 @@ async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: rea
   }
 }
 
-function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState): RegistrationStep[] {
+function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>): RegistrationStep[] {
   return [
     () => ctx.aisdk.hook("sdk", (input) => {
       if (!state.owned || input.package !== SDK_PACKAGE) return;
       input.sdk = {
         languageModel: (modelID) => createLanguageModel(modelID, {
-          run: (request, observer, signal) => layer.run(request, observer, signal),
+          run: createModelRun(layer, state, inputs, saveWindow, modelID),
+          carriedContextTokens: (sessionID) => carriedTokens(state, inputs, sessionID),
+          directory: ctx.location.directory,
           groups: () => state.groups,
           takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
           beforeSend: (sessionID, messageIDs) => recordHandover(inputs.outbox, sessionID, messageIDs),
@@ -163,6 +220,7 @@ async function removeDeletedSessions(events: AsyncIterator<{ readonly data: unkn
     const sessionID = deletedSessionID(next.value.data);
     if (sessionID === undefined) continue;
     inputs.registry.forget(sessionID);
+    inputs.context.forget(sessionID);
     await layer.remove(sessionID).catch(() => undefined);
     await inputs.outbox.forget(sessionID);
   }
@@ -246,7 +304,8 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
   if (ctx.location.workspaceID !== undefined) return;
 
   const models = parseCachedModels(await ctx.storage.get(MODELS_KEY));
-  const state: ProviderState = { models, groups: groupModels(models), owned: false };
+  const windows = parseStoredWindows(await ctx.storage.get(WINDOWS_KEY).catch(() => undefined));
+  const state: ProviderState = { models, groups: groupModels(models), windows, offeredWindows: new Map(), owned: false };
   const binary = (): string | undefined => resolveBinary(runtime);
   const layer = createSessionLayer({
     directory: ctx.location.directory,
@@ -255,20 +314,27 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
     store: createConversationStore(ctx.storage),
     onModels: createModelSink(ctx, state, runtime.warn),
   });
-  const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage) };
+  const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker() };
   const discovery = createDiscovery(layer, state, runtime);
+  const saveWindow = createWindowSink(ctx, state, runtime.warn);
 
   let registrations: Registration[];
   try {
     registrations = await registerInOrder([
       () => ctx.provider.transform((editor) => {
-        const hasBinary = binary() !== undefined;
-        offerProvider(editor, state, hasBinary);
-        // The host runs this callback when it builds its catalog, after setup returned, so discovery starts here.
-        // It runs only for the provider this plugin owns: another plugin's `antigravity` must not start an agent.
-        if (state.owned && state.groups.length === 0 && hasBinary) discovery.startOnce();
+        try {
+          const hasBinary = binary() !== undefined;
+          offerProvider(editor, state, hasBinary);
+          // The host runs this callback when it builds its catalog, after setup returned, so discovery starts here.
+          // It runs only for the provider this plugin owns: another plugin's `antigravity` must not start an agent.
+          if (state.owned && state.groups.length === 0 && hasBinary) discovery.startOnce();
+        } catch {
+          state.owned = false;
+          state.offeredWindows = new Map();
+          runtime.warn(LOG_PREFIX + OFFER_FAILED_MESSAGE);
+        }
       }),
-      ...registerHooks(ctx, state, layer, inputs),
+      ...registerHooks(ctx, state, layer, inputs, saveWindow),
     ]);
   } catch (error: unknown) {
     await closeLayer(layer, runtime.warn);

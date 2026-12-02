@@ -42,6 +42,7 @@ export interface TurnResult {
   readonly stopReason: string;
   readonly usage: TurnUsage | undefined;
   readonly contextTokens: number | undefined;
+  readonly contextWindow?: number;
 }
 export interface AgentSession {
   readonly sessionId: string;

@@ -11,7 +11,19 @@
     "contributes": {
       "panel": { "id": "antigravity", "name": "Google Antigravity", "icon": "assets/antigravity.svg" },
       "opencodePlugin": "dist/plugin",
-      "providerLogos": { "antigravity": "assets/antigravity.svg" }
+      "providerLogos": { "antigravity": "assets/antigravity.svg" },
+      "tools": [
+        { "match": "antigravity_read", "name": "Read", "icon": "file-text", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_edit", "name": "Edit", "icon": "pencil", "subtitle": "{input.summary}", "output": "code", "language": "diff" },
+        { "match": "antigravity_delete", "name": "Delete", "icon": "delete-bin", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_move", "name": "Move", "icon": "arrow-left-right", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_search", "name": "Search", "icon": "menu-search", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_execute", "name": "Shell", "icon": "terminal-box", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_think", "name": "Think", "icon": "brain-ai-3", "subtitle": "{input.summary}", "output": "markdown" },
+        { "match": "antigravity_fetch", "name": "Fetch", "icon": "global", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_switch_mode", "name": "Switch Mode", "icon": "route", "subtitle": "{input.summary}", "output": "text" },
+        { "match": "antigravity_other", "name": "Tool", "icon": "tools", "subtitle": "{input.summary}", "output": "text" }
+      ]
     }
   },
   "scripts": {
