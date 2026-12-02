@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { startAgent } from "../../src/plugin/acp/client.js";
+import { TERMINATION_GRACE_MS } from "../../src/plugin/acp/process-tree.js";
 import type { AgentUpdate } from "../../src/plugin/types.js";
 
 const binary = fileURLToPath(new URL("../fixtures/fake-agent.ts", import.meta.url));
@@ -58,17 +59,19 @@ test("classifies an unresolved binary", async () => {
 });
 
 const shortTimeout = 50;
+const startupBudget = 2_000;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const cancelledPermission = async () => ({ outcome: { outcome: "cancelled" as const } });
 
 test.skipIf(process.platform === "win32")("times out initialization and terminates the child", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
   const log = join(dir, "log");
-  const started = startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "silent-init" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: shortTimeout });
+  // This deadline starts before Bun loads the fixture. Leave room for a cold start.
   try {
-    const outcome = await Promise.race([started.catch((error: unknown) => error), wait(500).then(() => "hung")]);
-    expect(outcome).toMatchObject({ reason: "unresponsive" });
-    const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
+    await expect(startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "silent-init" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: 350 })).rejects.toMatchObject({ reason: "unresponsive" });
+    const [startup, initialize] = (await readFile(log, "utf8")).trimEnd().split("\n");
+    expect(initialize && JSON.parse(initialize).method).toBe("initialize");
+    const pid: number = JSON.parse(startup!).params.pid;
     expect(() => process.kill(pid, 0)).toThrow();
   } finally {
     try {
@@ -112,10 +115,13 @@ test("closing a connection releases a pending prompt and is idempotent", async (
 });
 
 test("bounds session creation without killing the child", async () => {
-  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "silent-new" }, clientVersion: "test", permission: cancelledPermission, controlTimeoutMs: shortTimeout });
+  let controlTimeoutMs = startupBudget;
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "silent-new" }, clientVersion: "test", permission: cancelledPermission, get controlTimeoutMs() { return controlTimeoutMs; } });
   try {
-    const outcome = await Promise.race([agent.newSession(tmpdir()).catch((error: unknown) => error), wait(500).then(() => "hung")]);
-    expect(outcome).toMatchObject({ reason: "unresponsive" });
+    controlTimeoutMs = shortTimeout;
+    await expect(agent.newSession(tmpdir())).rejects.toMatchObject({ reason: "unresponsive" });
+    controlTimeoutMs = startupBudget;
+    await agent.setModel("unused", "gemini-4-neon-high");
   } finally { await agent.close(); }
 });
 
@@ -123,12 +129,20 @@ test.skipIf(process.platform === "win32")("closed waits for teardown when stdout
   const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
   const log = join(dir, "log");
   const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "close-stdout" }, clientVersion: "test", permission: cancelledPermission });
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
   try {
-    const result = await Promise.race([agent.closed.then(() => "closed"), wait(500).then(() => "hung")]);
+    const request = agent.newSession(dir).catch((error: unknown) => error);
+    const deadline = new Promise<string>((resolve) => { watchdog = setTimeout(() => resolve("hung"), 2 * TERMINATION_GRACE_MS + 500); });
+    const result = await Promise.race([agent.closed.then(() => "closed"), deadline]);
     expect(result).toBe("closed");
     const pid: number = JSON.parse((await readFile(log, "utf8")).split("\n")[0]!).params.pid;
     expect(() => process.kill(pid, 0)).toThrow();
-  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+    expect(await request).toMatchObject({ reason: "exited" });
+  } finally {
+    clearTimeout(watchdog);
+    await agent.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("closing a session rejects its pending prompt and ignores late updates", async () => {
