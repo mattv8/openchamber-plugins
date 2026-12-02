@@ -15,6 +15,21 @@ test('the release manifest declares the provider contributions', async () => {
   });
 });
 
+test('the release manifest applies a valid release version and rejects lower versions', () => {
+  const previous = process.env.RELEASE_VERSION;
+  try {
+    process.env.RELEASE_VERSION = '0.3.0';
+    expect(antigravityManifest().version).toBe('0.3.0');
+    process.env.RELEASE_VERSION = '0.0.0';
+    expect(() => antigravityManifest()).toThrow('cannot be below');
+    process.env.RELEASE_VERSION = 'invalid';
+    expect(() => antigravityManifest()).toThrow('Invalid RELEASE_VERSION');
+  } finally {
+    if (previous === undefined) delete process.env.RELEASE_VERSION;
+    else process.env.RELEASE_VERSION = previous;
+  }
+});
+
 test('the release manifest rejects missing and extra tool matches', async () => {
   const manifest = antigravityManifest();
   const tools = manifest.openchamber.contributes.tools;
@@ -60,11 +75,13 @@ test('the plugin bundle imports only node builtins', () => {
 test('importing the tooling module does not load the plugin SDK', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'antigravity-module-'));
   try {
-    await mkdir(resolve(root, 'tooling'));
-    await copyFile(resolve(import.meta.dir, 'antigravity.ts'), resolve(root, 'tooling/antigravity.ts'));
+    await mkdir(resolve(root, 'tooling/plugins'), { recursive: true });
+    await copyFile(resolve(import.meta.dir, 'antigravity.ts'), resolve(root, 'tooling/plugins/antigravity.ts'));
+    await copyFile(resolve(import.meta.dir, '../version.ts'), resolve(root, 'tooling/version.ts'));
+    await copyFile(resolve(import.meta.dir, '../archive.ts'), resolve(root, 'tooling/archive.ts'));
     await mkdir(resolve(root, 'plugins/antigravity/src/plugin'), { recursive: true });
-    await copyFile(resolve(import.meta.dir, '../plugins/antigravity/src/plugin/tool-name.ts'), resolve(root, 'plugins/antigravity/src/plugin/tool-name.ts'));
-    const result = Bun.spawnSync([process.execPath, '-e', `await import(${JSON.stringify(resolve(root, 'tooling/antigravity.ts'))})`], { cwd: root });
+    await copyFile(resolve(import.meta.dir, '../../plugins/antigravity/src/plugin/tool-name.ts'), resolve(root, 'plugins/antigravity/src/plugin/tool-name.ts'));
+    const result = Bun.spawnSync([process.execPath, '-e', `await import(${JSON.stringify(resolve(root, 'tooling/plugins/antigravity.ts'))})`], { cwd: root });
     expect(result.exitCode).toBe(0);
   } finally {
     await rm(root, { recursive: true, force: true });

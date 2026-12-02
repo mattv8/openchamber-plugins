@@ -1,19 +1,22 @@
 import { createRequire, isBuiltin } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { cp, mkdir, readdir, rm, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type { parseManifestJson } from '@openchamber/sdk/schemas';
 import ts from 'typescript';
-import { TOOL_NAMES } from '../plugins/antigravity/src/plugin/tool-name.js';
+import { TOOL_NAMES } from '../../plugins/antigravity/src/plugin/tool-name.js';
+import { resolveReleaseVersion } from '../version.js';
+import { writeChecksum } from '../archive.js';
 
-const plugin = resolve(import.meta.dir, '../plugins/antigravity');
+const root = resolve(import.meta.dir, '../..');
+const plugin = resolve(root, 'plugins/antigravity');
 const logoLimit = 1024 * 1024;
 
 export const antigravityManifest = () => {
   const source = JSON.parse(readFileSync(resolve(plugin, 'package.json'), 'utf8'));
   return {
     name: source.name as string,
-    version: source.version as string,
+    version: resolveReleaseVersion(source.version as string),
     description: source.description as string,
     type: 'module',
     openchamber: source.openchamber as {
@@ -103,3 +106,49 @@ export const validateAntigravityTree = async (root: string): Promise<void> => {
   assertAntigravityImports(await Bun.file(resolve(root, 'dist/plugin/index.js')).text());
   await validateFiles(root);
 };
+
+export async function buildAntigravity(): Promise<void> {
+  const output = resolve(plugin, 'dist');
+  await rm(output, { recursive: true, force: true });
+  const result = await Bun.build({
+    entrypoints: [resolve(plugin, 'src/plugin/index.ts')], outdir: resolve(output, 'plugin'),
+    naming: 'index.js', format: 'esm', target: 'node', minify: false, splitting: false,
+  });
+  if (!result.success) throw new Error(`Antigravity bundling failed: ${result.logs.join('\n')}`);
+  assertAntigravityImports(await Bun.file(resolve(output, 'plugin/index.js')).text());
+  await Bun.write(resolve(output, 'plugin/package.json'), '{ "type": "module" }\n');
+  const manifest = antigravityManifest();
+  await assertAntigravityManifest(manifest);
+  await mkdir(resolve(output, 'manifests'), { recursive: true });
+  await Bun.write(resolve(output, 'manifests/package.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  console.log(`Built ${output}`);
+}
+
+export async function packageAntigravity(): Promise<string> {
+  const output = resolve(root, 'artifacts/antigravity');
+  const packageRoot = resolve(output, 'package');
+  if (!existsSync(resolve(plugin, 'dist/plugin/index.js'))) throw new Error('Package is blocked: run bun run build -- antigravity first.');
+  await rm(output, { recursive: true, force: true });
+  await mkdir(packageRoot, { recursive: true });
+  for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist', 'assets']) {
+    await cp(resolve(plugin, file), resolve(packageRoot, file), { recursive: true });
+  }
+  await Bun.write(resolve(packageRoot, 'package.json'), `${JSON.stringify(antigravityManifest(), null, 2)}\n`);
+  await validateAntigravityTree(packageRoot);
+  const archive = resolve(output, 'antigravity.zip');
+  const result = Bun.spawnSync(['zip', '-qr', archive, '.'], { cwd: packageRoot });
+  if (result.exitCode !== 0) throw new Error('zip failed for Antigravity');
+  await writeChecksum(archive);
+  console.log(`Prepared ${archive}`);
+  return archive;
+}
+
+export async function validateAntigravity(): Promise<void> {
+  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'assets/antigravity.svg']) {
+    if (!existsSync(resolve(plugin, file))) throw new Error(`Missing required release file: ${file}`);
+  }
+  await assertAntigravityManifest(antigravityManifest());
+  const packageRoot = resolve(root, 'artifacts/antigravity/package');
+  if (existsSync(packageRoot)) await validateAntigravityTree(packageRoot);
+  console.log('Antigravity manifest and release assets are valid.');
+}

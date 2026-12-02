@@ -1,29 +1,29 @@
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pluginById, plugins, tagPrefix, type PluginRelease } from './plugins.js';
+import { compareVersions, isVersion, nextPatch } from './version.js';
+export { nextPatch } from './version.js';
 
 export type Git = (args: string[]) => string;
 export type ReleasePlan = { shouldRelease: boolean; version?: string; previousTag?: string; reason: string };
-export const tagPrefix = 'git-graph/v';
-export const isVersion = (value: string): boolean => /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value);
-const compare = (a: string, b: string): number => a.split('.').map(Number).reduce((result, part, index) => result || part - Number(b.split('.')[index]!), 0);
-export const nextPatch = (version: string): string => {
-  if (!isVersion(version)) throw new Error(`Invalid semantic version: ${version}`);
-  const parts = version.split('.').map(Number);
-  return `${parts[0]!}.${parts[1]!}.${parts[2]! + 1}`;
-};
-export const sourceVersion = (path = 'plugins/git-graph/package.json'): string => {
-  const version = JSON.parse(readFileSync(path, 'utf8')).version;
+const excludedPrefixes = ['docs/', '.agents/', '.opencode/', '.github/screenshots/'];
+const sharedPrefixes = ['tooling/', '.github/workflows/', '.github/actions/'];
+const sharedFiles = ['package.json', 'tsconfig.json', 'bun.lock', 'bun.lockb'];
+export const sourceVersion = (plugin: PluginRelease): string => {
+  const version = JSON.parse(readFileSync(resolve(import.meta.dir, '..', plugin.sourceDirectory, 'package.json'), 'utf8')).version;
   if (typeof version !== 'string' || !isVersion(version)) throw new Error(`Invalid source package version: ${version}`);
   return version;
 };
-export const relevantPath = (path: string): boolean => {
-  if (/^(?:docs|\.agents|\.opencode)\//.test(path)) return false;
-  if (/\.md$/i.test(path) && path !== 'plugins/git-graph/THIRD_PARTY_NOTICES.md') return false;
-  return path.startsWith('plugins/git-graph/') || path.startsWith('tooling/') || path.startsWith('testing/') || path === 'package.json' || path === 'tsconfig.json' || path === 'bun.lock' || path === 'bun.lockb' || path.startsWith('.github/workflows/');
+export const relevantPath = (plugin: PluginRelease, path: string): boolean => {
+  if (excludedPrefixes.some((prefix) => path.startsWith(prefix))) return false;
+  if (/\.md$/i.test(path) && path !== `${plugin.sourceDirectory}/THIRD_PARTY_NOTICES.md`) return false;
+  return path.startsWith(`${plugin.sourceDirectory}/`) || [...plugin.releasePaths, ...sharedPrefixes].some((prefix) => path.startsWith(prefix)) || sharedFiles.includes(path);
 };
-export const planRelease = (source: string, git: Git, floor = sourceVersion()): ReleasePlan => {
+export const planRelease = (plugin: PluginRelease, source: string, git: Git, floor = sourceVersion(plugin)): ReleasePlan => {
   if (!isVersion(floor)) throw new Error(`Invalid source package version: ${floor}`);
-  const tags = git(['tag', '--list', `${tagPrefix}*`]).trim().split('\n').filter((tag) => isVersion(tag.slice(tagPrefix.length)))
-    .sort((a, b) => compare(a.slice(tagPrefix.length), b.slice(tagPrefix.length)));
+  const prefix = tagPrefix(plugin);
+  const tags = git(['tag', '--list', `${prefix}*`]).trim().split('\n').filter((tag) => tag.startsWith(prefix) && isVersion(tag.slice(prefix.length)))
+    .sort((a, b) => compareVersions(a.slice(prefix.length), b.slice(prefix.length)));
   const previousTag = tags.at(-1);
   if (!previousTag) return { shouldRelease: true, version: floor, reason: 'bootstrap release' };
   const previousCommit = git(['rev-list', '-n', '1', previousTag]).trim();
@@ -35,21 +35,43 @@ export const planRelease = (source: string, git: Git, floor = sourceVersion()): 
   if (!sourceHistory.some(([commit, tree]) => commit === previousCommit || tree === previousTree)) {
     return { shouldRelease: false, previousTag, reason: 'source predates latest release' };
   }
-  if (sourceTag) return { shouldRelease: true, version: sourceTag.slice(tagPrefix.length), previousTag, reason: 'retry existing source tag' };
+  if (sourceTag) return { shouldRelease: true, version: sourceTag.slice(prefix.length), previousTag, reason: 'retry existing source tag' };
   const changed = git(['diff', '--no-renames', '--name-only', `${previousTag}..${source}`]).trim().split('\n').filter(Boolean);
-  if (!changed.some(relevantPath)) return { shouldRelease: false, previousTag, reason: 'no release-relevant changes' };
-  const candidate = nextPatch(previousTag.slice(tagPrefix.length));
-  return { shouldRelease: true, version: compare(floor, candidate) > 0 ? floor : candidate, previousTag, reason: 'release-relevant changes' };
+  if (!changed.some((path) => relevantPath(plugin, path))) return { shouldRelease: false, previousTag, reason: 'no release-relevant changes' };
+  const candidate = nextPatch(previousTag.slice(prefix.length));
+  return { shouldRelease: true, version: compareVersions(floor, candidate) > 0 ? floor : candidate, previousTag, reason: 'release-relevant changes' };
 };
+export const matrixOutput = (plans: readonly { plugin: PluginRelease; plan: ReleasePlan }[]): string => {
+  const entries = plans.filter(({ plan }) => plan.shouldRelease).map(({ plugin, plan }) => ({
+    plugin: plugin.id, release_version: plan.version,
+  }));
+  return `plugins=${JSON.stringify(entries)}\nany=${entries.length > 0}\n`;
+};
+export const allPluginsOutput = (): string => `plugins=${JSON.stringify(plugins.map((plugin) => ({ plugin: plugin.id })))}\n`;
 if (import.meta.main) {
+  const argument = process.argv[2];
+  if (!argument || (argument !== '--all' && argument !== '--matrix' && !plugins.some((plugin) => plugin.id === argument))) {
+    throw new Error(`Usage: release-planner.ts <${plugins.map((plugin) => plugin.id).join('|')}> | --matrix | --all`);
+  }
   const source = process.env.SOURCE_SHA;
-  if (!source) throw new Error('SOURCE_SHA is required');
+  if (argument !== '--all' && !source) throw new Error('SOURCE_SHA is required');
   const git: Git = (args) => {
     const result = Bun.spawnSync(['git', ...args], { stdout: 'pipe', stderr: 'pipe' });
     if (result.exitCode !== 0) throw new Error(new TextDecoder().decode(result.stderr));
     return new TextDecoder().decode(result.stdout);
   };
-  const plan = planRelease(source, git);
-  console.log(JSON.stringify(plan));
-  if (process.env.GITHUB_OUTPUT) await Bun.write(process.env.GITHUB_OUTPUT, `should_release=${plan.shouldRelease}\nrelease_version=${plan.version ?? ''}\nprevious_tag=${plan.previousTag ?? ''}\nsource_sha=${source}\n`);
+  let output: string;
+  if (argument === '--all') {
+    output = allPluginsOutput();
+    console.log(output.trimEnd());
+  } else if (argument === '--matrix') {
+    const plans = plugins.map((plugin) => ({ plugin, plan: planRelease(plugin, source!, git) }));
+    for (const { plugin, plan } of plans) console.log(JSON.stringify({ plugin: plugin.id, ...plan }));
+    output = matrixOutput(plans);
+  } else {
+    const plan = planRelease(pluginById(argument), source!, git);
+    console.log(JSON.stringify(plan));
+    output = `should_release=${plan.shouldRelease}\nrelease_version=${plan.version ?? ''}\nprevious_tag=${plan.previousTag ?? ''}\nsource_sha=${source}\n`;
+  }
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
 }

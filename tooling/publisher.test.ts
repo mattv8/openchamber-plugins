@@ -3,8 +3,12 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { releaseManifest } from './release.js';
-import { assertPublication, publish, type Run, writePublishedOutput } from './publisher.js';
+import { releaseManifest } from './plugins/git-graph.js';
+import { assertPublication as assertPluginPublication, publish as publishPlugin, type Run, writePublishedOutput } from './publisher.js';
+import { pluginById } from './plugins.js';
+const gitGraph = pluginById('git-graph');
+const assertPublication = (directory: string, version: string, sourceSHA: string) => assertPluginPublication(gitGraph, directory, version, sourceSHA);
+const publish = (run: Run, directory: string, version: string, sourceSHA: string, repo: string, previousTag?: string) => publishPlugin(gitGraph, run, directory, version, sourceSHA, repo, previousTag);
 const source = 'a'.repeat(40);
 const fixture = async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'publisher-'));
@@ -54,6 +58,7 @@ test('a completed release is immutable and a missing release is created then res
   expect(publish(draft, 'assets', '0.1.1', source, 'owner/repo', 'git-graph/v0.1.0')).toBe(true);
   expect(calls.some((args) => args.includes('--generate-notes') && args.includes('--notes-start-tag'))).toBe(true);
   expect(calls.filter((args) => args[1] === 'upload')).toHaveLength(3);
+  expect(calls.find((args) => args[1] === 'edit')).toContain('--latest');
 });
 test('a same-version release pointing at another source fails', () => {
   const wrong: Run = (command, args) => command === 'git' ? { exitCode: 0, stdout: args[0] === 'rev-parse' ? `${source}\n` : '', stderr: '' } : ({ exitCode: 0, stdout: `{"isDraft":false,"targetCommitish":"${'b'.repeat(40)}"}`, stderr: '' });
@@ -141,4 +146,35 @@ test('a concurrently completed release is never overwritten after create', () =>
   };
   publish(run, 'assets', '0.1.0', source, 'owner/repo');
   expect(calls.some((args) => args[1] === 'upload' || args[1] === 'edit')).toBe(false);
+});
+
+test('antigravity creates its own release without changing latest', () => {
+  const plugin = pluginById('antigravity');
+  const calls: string[][] = [];
+  let views = 0;
+  const run: Run = (command, args) => {
+    if (command === 'git') return { exitCode: 0, stdout: args[0] === 'rev-parse' ? source : '', stderr: '' };
+    calls.push(args);
+    if (args[1] === 'view' && views++ === 0) return { exitCode: 1, stdout: '', stderr: 'not found' };
+    if (args[1] === 'view') return { exitCode: 0, stdout: JSON.stringify({ isDraft: true, targetCommitish: source }), stderr: '' };
+    return { exitCode: 0, stdout: '', stderr: '' };
+  };
+  expect(publishPlugin(plugin, run, 'assets', '0.1.0', source, 'owner/repo')).toBe(true);
+  expect(calls.find((args) => args[1] === 'create')).toEqual(['release', 'create', 'antigravity/v0.1.0', '--repo', 'owner/repo', '--target', source, '--draft', '--generate-notes', '--notes', '<!-- openchamber-automated-antigravity -->', '--title', 'Google Antigravity v0.1.0']);
+  expect(calls.filter((args) => args[1] === 'upload').map((args) => args[3])).toEqual([resolve('assets/antigravity.zip'), resolve('assets/antigravity.zip.sha256'), resolve('assets/provenance.json')]);
+  expect(calls.find((args) => args[1] === 'edit')).toContain('--latest=false');
+});
+
+test('another plugin marker cannot supersede a draft', () => {
+  const run: Run = (command, args) => command === 'git'
+    ? { exitCode: 0, stdout: args[0] === 'rev-parse' ? source : '', stderr: '' }
+    : { exitCode: 0, stdout: JSON.stringify({ isDraft: true, targetCommitish: 'b'.repeat(40), body: '<!-- openchamber-automated-git-graph -->' }), stderr: '' };
+  expect(() => publishPlugin(pluginById('antigravity'), run, 'assets', '0.1.0', source, 'owner/repo')).toThrow('different source SHA');
+});
+
+test('publication rejects an archive belonging to another plugin', async () => {
+  const root = await fixture();
+  try {
+    await expect(assertPluginPublication({ ...gitGraph, packageName: pluginById('antigravity').packageName }, root, '0.1.0', source)).rejects.toThrow('package name');
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

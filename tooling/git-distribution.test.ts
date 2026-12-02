@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { publishGitDistribution, type GitDistributionOptions } from './git-distribution.js';
 import type { Run } from './publisher.js';
-import { releaseManifest } from './release.js';
+import { releaseManifest } from './plugins/git-graph.js';
+import { archiveName, pluginById, type PluginRelease } from './plugins.js';
 
 const git = (directory: string, args: string[]): string => {
   const result = Bun.spawnSync(['git', ...args], { cwd: directory, stdout: 'pipe', stderr: 'pipe' });
@@ -14,12 +15,12 @@ const git = (directory: string, args: string[]): string => {
   return new TextDecoder().decode(result.stdout).trim();
 };
 
-const releaseRun = (sourceSHA: string, publicAssets: string): Run => (command, args) => {
+const releaseRun = (sourceSHA: string, publicAssets: string, plugin = pluginById('git-graph')): Run => (command, args) => {
   expect(command).toBe('gh');
   if (args.includes('download')) {
     const destination = args[args.indexOf('--dir') + 1];
     if (!destination) throw new Error('Missing release download directory');
-    for (const asset of ['git-graph.zip', 'git-graph.zip.sha256', 'provenance.json']) cpSync(resolve(publicAssets, asset), resolve(destination, asset));
+    for (const asset of [archiveName(plugin), `${archiveName(plugin)}.sha256`, 'provenance.json']) cpSync(resolve(publicAssets, asset), resolve(destination, asset));
     return { exitCode: 0, stdout: '', stderr: '' };
   }
   expect(args).toContain('view');
@@ -28,18 +29,18 @@ const releaseRun = (sourceSHA: string, publicAssets: string): Run => (command, a
     stdout: JSON.stringify({
       isDraft: false,
       targetCommitish: sourceSHA,
-      assets: ['git-graph.zip', 'git-graph.zip.sha256', 'provenance.json'].map((name) => ({ name, size: 1 })),
+      assets: [archiveName(plugin), `${archiveName(plugin)}.sha256`, 'provenance.json'].map((name) => ({ name, size: 1 })),
     }),
     stderr: '',
   };
 };
 
-const writeArtifact = async (directory: string, version: string, sourceSHA: string, includeObsolete: boolean): Promise<void> => {
+const writeArtifact = async (directory: string, version: string, sourceSHA: string, includeObsolete: boolean, plugin = pluginById('git-graph')): Promise<void> => {
   const tree = resolve(directory, 'tree');
   await mkdir(resolve(tree, 'dist/manifests'), { recursive: true });
   await mkdir(resolve(tree, 'dist/panel'), { recursive: true });
   await mkdir(resolve(tree, 'dist/service'), { recursive: true });
-  const manifest = JSON.stringify({ ...releaseManifest(), version });
+  const manifest = JSON.stringify({ ...releaseManifest(), name: plugin.packageName, version });
   await writeFile(resolve(tree, 'package.json'), manifest);
   await writeFile(resolve(tree, 'dist/manifests/package.json'), manifest);
   await writeFile(resolve(tree, 'dist/panel/main.js'), 'export {}\n');
@@ -47,12 +48,13 @@ const writeArtifact = async (directory: string, version: string, sourceSHA: stri
   await writeFile(resolve(tree, 'dist/panel/status.html'), '<main></main>\n');
   await writeFile(resolve(tree, 'dist/service/index.js'), 'export {}\n');
   if (includeObsolete) await writeFile(resolve(tree, 'obsolete.txt'), 'remove me\n');
-  await rm(resolve(directory, 'git-graph.zip'), { force: true });
-  const zip = Bun.spawnSync(['zip', '-qr', resolve(directory, 'git-graph.zip'), '.'], { cwd: tree });
+  const name = archiveName(plugin);
+  await rm(resolve(directory, name), { force: true });
+  const zip = Bun.spawnSync(['zip', '-qr', resolve(directory, name), '.'], { cwd: tree });
   if (zip.exitCode !== 0) throw new Error('Cannot create test release ZIP');
-  const digest = createHash('sha256').update(Buffer.from(await Bun.file(resolve(directory, 'git-graph.zip')).arrayBuffer())).digest('hex');
-  await writeFile(resolve(directory, 'git-graph.zip.sha256'), `${digest}  git-graph.zip\n`);
-  await writeFile(resolve(directory, 'provenance.json'), JSON.stringify({ sourceSHA, pluginVersion: version, archive: { name: 'git-graph.zip', sha256: digest } }));
+  const digest = createHash('sha256').update(Buffer.from(await Bun.file(resolve(directory, name)).arrayBuffer())).digest('hex');
+  await writeFile(resolve(directory, `${name}.sha256`), `${digest}  ${name}\n`);
+  await writeFile(resolve(directory, 'provenance.json'), JSON.stringify({ sourceSHA, pluginVersion: version, archive: { name, sha256: digest } }));
   await rm(tree, { recursive: true, force: true });
 };
 
@@ -73,12 +75,13 @@ const createFixture = async () => {
   return { root, remote, source, firstSource };
 };
 
-const options = (publicAssets: string, version: string, sourceSHA: string, remote: string): GitDistributionOptions => ({
+const options = (publicAssets: string, version: string, sourceSHA: string, remote: string, plugin: PluginRelease = pluginById('git-graph')): GitDistributionOptions => ({
+  plugin,
   version,
   sourceSHA,
   repo: 'owner/repo',
   remote,
-  runGh: releaseRun(sourceSHA, publicAssets),
+  runGh: releaseRun(sourceSHA, publicAssets, plugin),
 });
 
 test('publishes a validated archive to a bare remote and removes obsolete files on upgrade', async () => {
@@ -213,6 +216,38 @@ test('does not change the branch when public asset download fails', async () => 
     await expect(publishGitDistribution({ ...options(publicAssets, '0.1.0', fixture.firstSource, fixture.remote), runGh: failingDownload })).rejects.toThrow('download failed');
     const branch = Bun.spawnSync(['git', '--git-dir', fixture.remote, 'show-ref', '--verify', '--quiet', 'refs/heads/git-graph']);
     expect(branch.exitCode).not.toBe(0);
+  } finally {
+    await rm(fixture.root, { recursive: true, force: true });
+  }
+});
+
+test('antigravity uses its own branch and rejects an existing foreign package', async () => {
+  const fixture = await createFixture();
+  const graphAssets = resolve(fixture.root, 'graph');
+  const assets = resolve(fixture.root, 'antigravity');
+  const plugin = { ...pluginById('antigravity'), async validateTree(): Promise<void> {} };
+  try {
+    await mkdir(graphAssets);
+    await mkdir(assets);
+    await writeArtifact(graphAssets, '0.1.0', fixture.firstSource, false);
+    await publishGitDistribution(options(graphAssets, '0.1.0', fixture.firstSource, fixture.remote));
+    const graphCommit = git(fixture.root, ['--git-dir', fixture.remote, 'rev-parse', 'git-graph']);
+    await writeArtifact(assets, '0.1.0', fixture.firstSource, false, plugin);
+    await expect(publishGitDistribution(options(assets, '0.1.0', fixture.firstSource, fixture.remote, plugin))).resolves.toBe('published');
+    const message = git(fixture.root, ['--git-dir', fixture.remote, 'show', '-s', '--format=%B', 'antigravity']);
+    expect(message).toContain('Publish Google Antigravity v0.1.0');
+    expect(message).toContain('<!-- openchamber-antigravity-distribution -->');
+    expect(git(fixture.root, ['--git-dir', fixture.remote, 'rev-parse', 'git-graph'])).toBe(graphCommit);
+
+    const branchWork = resolve(fixture.root, 'branch-work');
+    git(fixture.root, ['clone', '--branch', 'antigravity', fixture.remote, branchWork]);
+    git(branchWork, ['config', 'user.name', 'Fixture']);
+    git(branchWork, ['config', 'user.email', 'fixture@example.test']);
+    await writeFile(resolve(branchWork, 'package.json'), JSON.stringify({ ...releaseManifest(), version: '0.1.0' }));
+    git(branchWork, ['add', 'package.json']);
+    git(branchWork, ['commit', '-m', 'Foreign package', '-m', `<!-- openchamber-antigravity-distribution -->\n\nSource-SHA: ${fixture.firstSource}\nArchive-SHA256: ${'a'.repeat(64)}`]);
+    git(branchWork, ['push', 'origin', 'antigravity']);
+    await expect(publishGitDistribution(options(assets, '0.1.0', fixture.firstSource, fixture.remote, plugin))).rejects.toThrow('invalid package');
   } finally {
     await rm(fixture.root, { recursive: true, force: true });
   }
