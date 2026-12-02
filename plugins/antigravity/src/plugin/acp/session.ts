@@ -1,0 +1,442 @@
+import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { AgentConnection, AgentSession, ConversationState, SessionLayer, SessionLayerOptions, TurnObserver, TurnRequest, TurnResult } from "../types.js";
+import { AgentFailure } from "../types.js";
+import { chooseOption, toPermissionCheck } from "./permission.js";
+
+const DEFAULT_CANCEL_DEADLINE_MS = 10_000;
+const PERMISSION_DRAIN_MS = 3_000;
+const CLOSE_DEADLINE_MS = 5_000;
+const CLOSE_FAILURE_MESSAGE = "The Antigravity CLI did not exit.";
+
+interface ActiveTurn {
+  readonly controller: AbortController;
+  readonly agent: string;
+  readonly permissions: Set<() => void>;
+  readonly tasks: Set<Promise<unknown>>;
+  readonly sessionID: string;
+  state: "preparing" | "prompting" | "ended";
+  stopped: { error: unknown } | undefined;
+}
+
+interface Conversation {
+  readonly sessionID: string;
+  readonly sessionId: string;
+  readonly connection: AgentConnection;
+  readonly connectionKey: Promise<AgentConnection>;
+  model: string | undefined;
+  active: ActiveTurn | undefined;
+}
+
+function abortError(): Error {
+  const error = new Error("The turn was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+export function createSessionLayer(options: SessionLayerOptions, timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number } = {}): SessionLayer {
+  let connecting: Promise<AgentConnection> | undefined;
+  let connected: AgentConnection | undefined;
+  let closed = false;
+  let closing: Promise<void> | undefined;
+  const conversations = new Map<string, Conversation>();
+  const queues = new Map<string, Promise<void>>();
+  const generations = new Map<string, number>();
+  const tombstones = new Map<string, Promise<void>>();
+  const invalidations = new Map<string, Set<() => void>>();
+  const writes = new Map<string, Set<Promise<void>>>();
+  const drains = new Map<string, Promise<void>>();
+  const closes = new Set<Promise<void>>();
+  const starts = new Set<Promise<void>>();
+  let closeFailed = false;
+  const deadline = timing.cancelDeadlineMs ?? DEFAULT_CANCEL_DEADLINE_MS;
+
+  function endTurn(turn: ActiveTurn) {
+    if (turn.state === "ended") return;
+    turn.state = "ended";
+    for (const cancel of turn.permissions) cancel();
+    if (turn.tasks.size) {
+      const drain = drainPermissions(turn.tasks);
+      drains.set(turn.sessionID, drain);
+      void drain.then(() => { if (drains.get(turn.sessionID) === drain) drains.delete(turn.sessionID); });
+    }
+  }
+
+  async function drainPermissions(tasks: Set<Promise<unknown>>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => { timer = setTimeout(resolve, timing.permissionDrainMs ?? PERMISSION_DRAIN_MS); });
+    try {
+      await Promise.race([Promise.allSettled([...tasks]), timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  function stopTurn(turn: ActiveTurn) {
+    turn.controller.abort();
+    endTurn(turn);
+  }
+
+  function closeConnection(connection: AgentConnection): Promise<void> {
+    const closingConnection = Promise.resolve().then(() => connection.close()).catch(() => { closeFailed = true; });
+    closes.add(closingConnection);
+    void closingConnection.then(() => { closes.delete(closingConnection); });
+    return closingConnection;
+  }
+
+  async function waitForCloses() {
+    if (closes.size === 0 && starts.size === 0) {
+      if (closeFailed) throw new AgentFailure("other", CLOSE_FAILURE_MESSAGE);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { reject(new AgentFailure("other", CLOSE_FAILURE_MESSAGE)); }, timing.closeDeadlineMs ?? CLOSE_DEADLINE_MS);
+    });
+    const settle = async () => {
+      while (closes.size || starts.size) await Promise.all([...closes, ...starts]);
+      if (closeFailed) throw new AgentFailure("other", CLOSE_FAILURE_MESSAGE);
+    };
+    try {
+      await Promise.race([settle(), deadline]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  function forget(connection: Promise<AgentConnection>): Promise<void> | undefined {
+    if (connecting !== connection) return;
+    connecting = undefined;
+    const current = connected;
+    connected = undefined;
+    for (const conversation of conversations.values()) {
+      if (conversation.active) stopTurn(conversation.active);
+    }
+    conversations.clear();
+    if (current) return closeConnection(current);
+  }
+
+  function isUnresponsive(error: unknown): boolean {
+    return error instanceof AgentFailure && error.reason === "unresponsive";
+  }
+
+  async function control<T>(connection: AgentConnection, call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (isUnresponsive(error) && connected === connection && connecting) {
+        void forget(connecting);
+      }
+      throw error;
+    }
+  }
+
+  async function closeSession(connection: AgentConnection, id: string): Promise<void> {
+    try {
+      await control(connection, () => connection.closeSession(id));
+    } catch (error) {
+      if (isUnresponsive(error)) throw error;
+    }
+  }
+
+  function canAllow(request: RequestPermissionRequest) {
+    return request.options.some((option) => option.kind === "allow_once");
+  }
+
+  async function permission(key: Promise<AgentConnection>, request: RequestPermissionRequest, incoming: AbortSignal): Promise<RequestPermissionResponse> {
+    if (connecting !== key || incoming.aborted) return chooseOption(request, "cancel");
+    const matches = [...conversations.values()].filter((item) => item.connectionKey === key && item.sessionId === request.sessionId);
+    const conversation = matches.length === 1 ? matches[0] : undefined;
+    const turn = conversation?.active;
+    if (!conversation || !turn || turn.state !== "prompting" || turn.controller.signal.aborted || !canAllow(request)) return chooseOption(request, "cancel");
+    const controller = new AbortController();
+    const signal = controller.signal;
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (decision: "allow" | "reject" | "cancel") => {
+        if (settled) return;
+        settled = true;
+        incoming.removeEventListener("abort", cancel);
+        turn.controller.signal.removeEventListener("abort", cancel);
+        turn.permissions.delete(cancel);
+        controller.abort();
+        resolve(chooseOption(request, decision));
+      };
+      const cancel = () => { finish("cancel"); };
+      turn.permissions.add(cancel);
+      incoming.addEventListener("abort", cancel, { once: true });
+      turn.controller.signal.addEventListener("abort", cancel, { once: true });
+      const task = Promise.resolve().then(() => {
+        if (settled) return undefined;
+        return options.askPermission({
+        sessionID: conversation.sessionID,
+        agent: turn.agent,
+        ...toPermissionCheck(request),
+        }, signal);
+      });
+      turn.tasks.add(task);
+      void task.then(
+        () => { turn.tasks.delete(task); },
+        () => { turn.tasks.delete(task); },
+      );
+      void task.then(
+        (outcome) => {
+          if (connecting !== key || conversation.active !== turn || turn.state !== "prompting" || signal.aborted || outcome === undefined) return finish("cancel");
+          finish(outcome === "allowed" ? "allow" : "reject");
+        },
+        (error: unknown) => {
+          if (settled) return;
+          turn.stopped = { error };
+          turn.controller.abort();
+          finish("cancel");
+        },
+      );
+    });
+  }
+
+  function connect(): Promise<AgentConnection> {
+    if (closed) return Promise.reject(abortError());
+    if (connecting) return connecting;
+    const pending: Promise<AgentConnection> = Promise.resolve().then(() => options.connect({
+      permission: (request, signal) => permission(pending, request, signal),
+    }));
+    let established = false;
+    connecting = pending;
+    void pending.then(
+      (connection) => {
+        if (connecting !== pending) return;
+        established = true;
+        connected = connection;
+        void connection.closed.then(() => { forget(pending); }, () => { forget(pending); });
+      },
+      () => { forget(pending); },
+    );
+    const start = pending.then(
+      (connection) => established ? undefined : closeConnection(connection),
+      () => {},
+    );
+    starts.add(start);
+    void start.then(() => { starts.delete(start); });
+    return pending;
+  }
+
+  function reportModels(session: AgentSession) {
+    if (session.models.length) options.onModels(session.models);
+  }
+
+  function valid(sessionID: string, generation: number) {
+    return !closed && (generations.get(sessionID) ?? 0) === generation;
+  }
+
+  function requireValid(sessionID: string, generation: number) {
+    if (!valid(sessionID, generation)) throw abortError();
+  }
+
+  function trackWrite(sessionID: string, write: Promise<void>) {
+    const pending = writes.get(sessionID) ?? new Set<Promise<void>>();
+    writes.set(sessionID, pending);
+    pending.add(write);
+    void write.then(
+      () => { pending.delete(write); if (pending.size === 0 && writes.get(sessionID) === pending) writes.delete(sessionID); },
+      () => { pending.delete(write); if (pending.size === 0 && writes.get(sessionID) === pending) writes.delete(sessionID); },
+    );
+    return write;
+  }
+
+  async function openConversation(sessionID: string, generation: number): Promise<{ conversation: Conversation; state: ConversationState }> {
+    const existing = conversations.get(sessionID);
+    if (existing) return { conversation: existing, state: "continued" };
+    const connectionPromise = connect();
+    const connection = await connectionPromise;
+    requireValid(sessionID, generation);
+    const saved = tombstones.has(sessionID) ? undefined : await options.store.get(sessionID);
+    requireValid(sessionID, generation);
+    let session: AgentSession | undefined;
+    let state: ConversationState = "fresh";
+    if (saved) {
+      try {
+        session = await control(connection, () => connection.resumeSession(saved, options.directory));
+        state = "resumed";
+      } catch (error) {
+        if (isUnresponsive(error)) throw error;
+        requireValid(sessionID, generation);
+        session = undefined;
+      }
+    }
+    if (!session) {
+      session = await control(connection, () => connection.newSession(options.directory));
+      if (!valid(sessionID, generation) || connecting !== connectionPromise) {
+        void closeSession(connection, session.sessionId).catch(() => {});
+        throw abortError();
+      }
+      const removal = tombstones.get(sessionID);
+      if (removal) {
+        const id = session.sessionId;
+        const write = removal.catch(() => {}).then(async () => {
+          if (valid(sessionID, generation) && conversations.get(sessionID)?.sessionId === id) {
+            await options.store.set(sessionID, id);
+            if (tombstones.get(sessionID) === removal) tombstones.delete(sessionID);
+          }
+        });
+        void trackWrite(sessionID, write).catch(() => {});
+      } else {
+        try {
+          await trackWrite(sessionID, options.store.set(sessionID, session.sessionId));
+        } catch (error) {
+          void closeSession(connection, session.sessionId).catch(() => {});
+          throw error;
+        }
+      }
+    }
+    if (!valid(sessionID, generation) || connecting !== connectionPromise) {
+      void closeSession(connection, session.sessionId).catch(() => {});
+      throw abortError();
+    }
+    reportModels(session);
+    const conversation: Conversation = {
+      sessionID, sessionId: session.sessionId, connection, connectionKey: connectionPromise, model: session.currentModel, active: undefined,
+    };
+    if (connecting === connectionPromise) conversations.set(sessionID, conversation);
+    return { conversation, state };
+  }
+
+  async function waitForPrompt(prompt: Promise<TurnResult>, conversation: Conversation, turn: ActiveTurn): Promise<TurnResult> {
+    const signal = turn.controller.signal;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    const abandoned = new Promise<"abandoned">((resolve) => {
+      onAbort = () => { timer = setTimeout(() => { resolve("abandoned"); }, deadline); };
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const settled = prompt.then(
+      (value) => { endTurn(turn); return { kind: "resolved" as const, value }; },
+      (error: unknown) => { endTurn(turn); return { kind: "rejected" as const, error }; },
+    );
+    try {
+      const outcome = await Promise.race([settled, abandoned]);
+      if (outcome === "abandoned") {
+        if (conversations.get(conversation.sessionID) === conversation) {
+          conversations.delete(conversation.sessionID);
+          const removal = options.store.remove(conversation.sessionID);
+          tombstones.set(conversation.sessionID, removal);
+          void removal.then(
+            () => { if (tombstones.get(conversation.sessionID) === removal) tombstones.delete(conversation.sessionID); },
+            () => {},
+          );
+        }
+        void closeSession(conversation.connection, conversation.sessionId).catch(() => {});
+      }
+      if (turn.stopped) throw turn.stopped.error;
+      if (signal.aborted) throw abortError();
+      if (outcome === "abandoned") throw abortError();
+      if (outcome.kind === "rejected") throw outcome.error;
+      return outcome.value;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async function runTurn(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number): Promise<TurnResult> {
+    await drains.get(request.sessionID);
+    requireValid(request.sessionID, generation);
+    if (signal.aborted) throw abortError();
+    const { conversation, state } = await openConversation(request.sessionID, generation);
+    requireValid(request.sessionID, generation);
+    if (signal.aborted) throw abortError();
+    const controller = new AbortController();
+    const turn: ActiveTurn = { controller, agent: request.agent, sessionID: request.sessionID, stopped: undefined, state: "preparing", permissions: new Set(), tasks: new Set() };
+    conversation.active = turn;
+    const cancel = () => { stopTurn(turn); };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      observer.onConversation(state);
+      if (request.slug !== conversation.model) {
+        await control(conversation.connection, () => conversation.connection.setModel(conversation.sessionId, request.slug));
+        conversation.model = request.slug;
+      }
+      if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+      await observer.beforePrompt();
+      if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+      turn.state = "prompting";
+      const prompt = conversation.connection.prompt({
+        sessionId: conversation.sessionId,
+        parts: request.prompt,
+        signal: controller.signal,
+        onUpdate: (update) => {
+          if (conversation.active === turn && !controller.signal.aborted) observer.onUpdate(update);
+        },
+      });
+      return await waitForPrompt(prompt, conversation, turn);
+    } finally {
+      endTurn(turn);
+      signal.removeEventListener("abort", cancel);
+      if (conversation.active === turn) conversation.active = undefined;
+    }
+  }
+
+  return {
+    async listModels() {
+      const connection = await connect();
+      if (closed) throw abortError();
+      const session = await control(connection, () => connection.newSession(options.directory));
+      if (closed) {
+        void closeSession(connection, session.sessionId).catch(() => {});
+        throw abortError();
+      }
+      reportModels(session);
+      await closeSession(connection, session.sessionId);
+      return session.models;
+    },
+    run(request, observer, signal) {
+      if (closed) return Promise.reject(abortError());
+      const generation = generations.get(request.sessionID) ?? 0;
+      const previous = queues.get(request.sessionID) ?? Promise.resolve();
+      const result = previous.then(() => runTurn(request, observer, signal, generation));
+      const tail = result.then(() => {}, () => {}).then(async () => { await drains.get(request.sessionID); });
+      queues.set(request.sessionID, tail);
+      void tail.then(() => { if (queues.get(request.sessionID) === tail) queues.delete(request.sessionID); });
+      const callbacks = invalidations.get(request.sessionID) ?? new Set<() => void>();
+      invalidations.set(request.sessionID, callbacks);
+      let invalidate!: () => void;
+      const cancelled = new Promise<never>((_, reject) => { invalidate = () => { reject(abortError()); }; });
+      callbacks.add(invalidate);
+      return Promise.race([result, cancelled]).finally(() => {
+        callbacks.delete(invalidate);
+        if (callbacks.size === 0 && invalidations.get(request.sessionID) === callbacks) invalidations.delete(request.sessionID);
+      });
+    },
+    async remove(sessionID) {
+      generations.set(sessionID, (generations.get(sessionID) ?? 0) + 1);
+      for (const invalidate of invalidations.get(sessionID) ?? []) invalidate();
+      invalidations.delete(sessionID);
+      queues.delete(sessionID);
+      const conversation = conversations.get(sessionID);
+      conversations.delete(sessionID);
+      if (conversation?.active) stopTurn(conversation.active);
+      let failure: unknown;
+      if (conversation) {
+        try {
+          await closeSession(conversation.connection, conversation.sessionId);
+        } catch (error) {
+          failure = error;
+        }
+      }
+      await Promise.allSettled([...(writes.get(sessionID) ?? [])]);
+      await tombstones.get(sessionID)?.catch(() => {});
+      await options.store.remove(sessionID);
+      if (failure !== undefined) throw failure;
+    },
+    close() {
+      if (closing) return closing;
+      closed = true;
+      for (const callbacks of invalidations.values()) for (const invalidate of callbacks) invalidate();
+      invalidations.clear();
+      queues.clear();
+      const pending = connecting;
+      if (pending) void forget(pending);
+      closing = waitForCloses();
+      return closing;
+    },
+  };
+}

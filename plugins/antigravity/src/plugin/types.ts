@@ -1,0 +1,130 @@
+import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+
+export interface AgentModel { readonly slug: string; readonly name: string }
+export type ToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
+export interface ToolCallLocation { readonly path: string; readonly line?: number }
+export type ToolCallContent =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "diff"; readonly path: string; readonly oldText: string | null; readonly newText: string };
+
+export interface ToolCallReport {
+  readonly toolCallId: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly kind?: string;
+  readonly status?: ToolCallStatus;
+  readonly rawInput?: unknown;
+  readonly content?: readonly ToolCallContent[];
+  readonly locations?: readonly ToolCallLocation[];
+}
+export type AgentUpdate =
+  | { readonly kind: "message"; readonly text: string }
+  | { readonly kind: "thought"; readonly text: string }
+  | { readonly kind: "tool-call"; readonly call: ToolCallReport }
+  | { readonly kind: "tool-call-update"; readonly call: ToolCallReport };
+export type PromptPart =
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "image"; readonly data: string; readonly mimeType: string };
+/** What the user submitted for one request: the parts to send and the stored ids of the messages they came from. */
+export interface SubmittedInput {
+  readonly parts: readonly PromptPart[];
+  readonly messageIDs: readonly string[];
+}
+/** The delivery of a message could not be recorded, so the message was not handed to the agent. */
+export class DeliveryNotRecorded extends Error {
+  constructor() {
+    super("Antigravity could not record this message, so it was not sent. It goes out with your next message.");
+    this.name = "DeliveryNotRecorded";
+  }
+}
+export interface TurnUsage { readonly output: number; readonly thought: number }
+export interface TurnResult {
+  readonly stopReason: string;
+  readonly usage: TurnUsage | undefined;
+  readonly contextTokens: number | undefined;
+}
+export interface AgentSession {
+  readonly sessionId: string;
+  readonly models: readonly AgentModel[];
+  readonly currentModel: string | undefined;
+}
+export type AgentFailureReason = "not-found" | "exited" | "auth-required" | "unresponsive" | "other";
+export class AgentFailure extends Error {
+  readonly reason: AgentFailureReason;
+
+  constructor(reason: AgentFailureReason, message: string) {
+    super(message);
+    this.reason = reason;
+  }
+}
+/**
+ * Every call except `prompt` settles within a bounded time, rejecting with an `unresponsive` failure when the CLI
+ * stays silent. `closed` resolves when the process exited or its transport ended; in the second case the connection
+ * has already terminated the process group. `closeSession` also drops that session's update listener and rejects
+ * its pending prompt, so an abandoned turn leaves nothing behind.
+ */
+export interface AgentConnection {
+  readonly closed: Promise<void>;
+  newSession(cwd: string): Promise<AgentSession>;
+  resumeSession(sessionId: string, cwd: string): Promise<AgentSession>;
+  setModel(sessionId: string, modelId: string): Promise<void>;
+  closeSession(sessionId: string): Promise<void>;
+  prompt(input: { sessionId: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
+  close(): Promise<void>;
+}
+export interface PermissionCheck {
+  readonly sessionID: string;
+  readonly agent: string | undefined;
+  readonly action: string;
+  readonly resources: readonly string[];
+  readonly metadata: Record<string, unknown>;
+}
+/** The user declined a permission request without feedback: the turn ends quietly instead of failing. */
+export class TurnDeclined extends Error {
+  constructor() {
+    super("The permission request was declined.");
+    this.name = "TurnDeclined";
+  }
+}
+/** A rejected promise instead of an outcome means the turn must stop, and `run` rejects with that same error. */
+export type PermissionOutcome = "allowed" | "denied";
+export interface ConversationStore {
+  get(sessionID: string): Promise<string | undefined>;
+  set(sessionID: string, acpSessionId: string): Promise<void>;
+  remove(sessionID: string): Promise<void>;
+}
+export type ConversationState = "continued" | "resumed" | "fresh";
+export interface TurnRequest {
+  readonly sessionID: string;
+  /** The OpenCode agent whose permission rules apply. A turn without one is refused before it gets here. */
+  readonly agent: string;
+  readonly slug: string;
+  readonly prompt: readonly PromptPart[];
+}
+export interface TurnObserver {
+  onConversation(state: ConversationState): void;
+  onUpdate(update: AgentUpdate): void;
+  /**
+   * Awaited once, after the model is set and immediately before the prompt is handed to the agent.
+   * A rejection stops the turn: the prompt is not sent and `run` rejects with that same error.
+   */
+  beforePrompt(): Promise<void>;
+}
+export interface SessionLayer {
+  listModels(): Promise<readonly AgentModel[]>;
+  run(request: TurnRequest, observer: TurnObserver, signal: AbortSignal): Promise<TurnResult>;
+  remove(sessionID: string): Promise<void>;
+  close(): Promise<void>;
+}
+export interface SessionLayerOptions {
+  readonly directory: string;
+  /** `signal` aborts when the agent withdraws the request or its connection ends. */
+  readonly connect: (handlers: { permission: (request: RequestPermissionRequest, signal: AbortSignal) => Promise<RequestPermissionResponse> }) => Promise<AgentConnection>;
+  /**
+   * After `signal` aborts, the promise settles only once the host's pending request was cleaned up or given up on.
+   * The session layer waits for that (bounded) before the session's next turn, so a cleanup never touches a later turn.
+   */
+  readonly askPermission: (check: PermissionCheck, signal: AbortSignal) => Promise<PermissionOutcome>;
+  readonly store: ConversationStore;
+  readonly onModels: (models: readonly AgentModel[]) => void;
+}
