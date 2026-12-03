@@ -9,7 +9,7 @@ Extensions for [OpenChamber](https://openchamber.dev), the web and desktop inter
 | Plugin | What it adds | Paste into **Add extension** | Needs |
 | --- | --- | --- | --- |
 | [Git Graph](#git-graph) | A commit graph in the Work Status panel, with hover cards, changed files and a commit menu | `https://github.com/mattv8/openchamber-plugins.git#git-graph` | OpenChamber 2.1.1 or later, `git` |
-| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer | `https://github.com/mattv8/openchamber-plugins.git#antigravity` | OpenChamber 2.8.1 or later, the Antigravity CLI |
+| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker and its quota on the Usage page, answered by the Antigravity CLI on your computer | `https://github.com/mattv8/openchamber-plugins.git#antigravity` | OpenChamber 2.8.1 or later, the Antigravity CLI |
 
 ## Add a plugin
 
@@ -74,9 +74,9 @@ For GitHub remotes, the hover card shows the author's GitHub username and avatar
 Google Antigravity's models appear in OpenChamber's model picker. Each reply comes from the Antigravity CLI (`agy`) running on your computer, with its own sign-in, tools and conversation.
 
 > [!WARNING]
-> **Preview.** The plugin's tests run against a scripted stand-in for the CLI, in OpenCode 2.4.3 and OpenChamber 2.8.2. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and the plugin has not been tried on Windows.
+> **Preview.** The plugin's tests run against a scripted stand-in for the CLI, in OpenCode 2.4.3 and OpenChamber 2.8.2. The real CLI has run in a protocol check, where it listed its models, and its `agy usage` report has been checked against the Usage card. No turn has run against a working Antigravity account yet, and the plugin has not been tried on Windows.
 >
-> **Google's terms.** Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through its supported interfaces, such as the Agent Client Protocol behind a third-party UI. This plugin runs only `agy acp` and never reads the CLI's credentials. Google decides how it enforces its terms, and at least one person reported a suspended Antigravity account after using a similar wrapper. The terms say a suspension does not affect the rest of your Google account. Use the plugin at your own risk. It is not made or endorsed by Google.
+> **Google's terms.** Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through its supported interfaces, such as the Agent Client Protocol behind a third-party UI. This plugin runs only `agy acp` for turns and `agy usage` for the usage card, and never reads the CLI's credentials. Google decides how it enforces its terms, and at least one person reported a suspended Antigravity account after using a similar wrapper. The terms say a suspension does not affect the rest of your Google account. Use the plugin at your own risk. It is not made or endorsed by Google.
 >
 > **Your data.** Google records what you send through the CLI and may use it to improve its products, as those terms describe. Antigravity's own settings control part of that use.
 
@@ -114,6 +114,8 @@ Pick a model under **Google Antigravity** in the model picker. The list comes fr
 Orchestrator entries pair two models. The planner named in brackets plans and reviews the work, and Gemini 4 Hydrogen carries out the searches, edits and test runs. They have no effort levels.
 
 **Settings → Providers** shows a Google Antigravity card that reads **Connected** once the CLI has listed its models. The account there is a reference to the CLI's own sign-in; the plugin stores no key.
+
+**Settings → Usage** lists Google Antigravity with the quota the CLI reports. The weekly limit appears as a window with its remaining share and reset time, and it can also show in the header and the Work Status panel. The extension asks the CLI for the report on demand; it does not read the CLI's credentials.
 
 The picker shows each model's context size as the CLI reports it. A model the CLI has not answered with yet shows 1M. The Work Status panel shows how full the CLI's context is, up to about three quarters of the window. The plugin stops the reading there because OpenCode would otherwise compact the session, and compacting cannot shrink the CLI's own context. Until the CLI reports a fill for a session, the reading stays near 0%.
 

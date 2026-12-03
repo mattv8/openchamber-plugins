@@ -10,6 +10,13 @@ test('the release manifest declares the provider contributions', async () => {
   expect(manifest.description).toBe('Runs Google Antigravity models through the Antigravity CLI on this computer.');
   expect(manifest.openchamber.contributes).toMatchObject({
     panel: { id: 'antigravity', name: 'Google Antigravity', icon: 'assets/antigravity.svg' },
+    service: {
+      entry: 'dist/service/index.js',
+      runtime: 'host',
+      provides: ['quota'],
+      permissions: { exec: ['agy'] },
+    },
+    quota: { providers: [] },
     opencodePlugin: 'dist/plugin',
     providerLogos: { antigravity: 'assets/antigravity.svg' },
   });
@@ -44,6 +51,15 @@ test('the release manifest rejects a duplicated tool match', async () => {
   const tools = manifest.openchamber.contributes.tools;
   manifest.openchamber.contributes.tools = [...tools, { ...tools[0]! }];
   await expect(assertAntigravityManifest(manifest)).rejects.toThrow();
+});
+
+test('the release manifest keeps the usage service tied to the CLI', async () => {
+  const manifest = antigravityManifest();
+  manifest.openchamber.contributes.quota.providers = ['openrouter'];
+  await expect(assertAntigravityManifest(manifest)).rejects.toThrow('usage providers');
+  const wrongEntry = antigravityManifest();
+  wrongEntry.openchamber.contributes.service.entry = 'dist/usage.js';
+  await expect(assertAntigravityManifest(wrongEntry)).rejects.toThrow('usage service');
 });
 
 test('the plugin bundle imports only node builtins', () => {

@@ -6,7 +6,7 @@ User-visible behavior is described in [`plugins/antigravity/README.md`](../plugi
 
 Section 6 of Antigravity's terms permits running the unmodified CLI through its supported interfaces behind a third-party UI. Everything here keeps the plugin inside that.
 
-- The plugin starts one program, `agy acp`, without a shell. It reads no CLI credentials or config and calls no Google API.
+- The plugin starts one program for turns, `agy acp`, and its quota service starts `agy usage --json` on demand. Neither runs through a shell, reads CLI credentials or config, or calls a Google API.
 - Only messages the user submitted reach the CLI. Titles and compaction summaries are answered locally without a model (`side-requests.ts`), because answering them through the CLI would make it a raw model proxy.
 - Subagent results, shell output, system updates and compaction summaries stay in OpenCode.
 - OpenChamber's agent tools are not offered to the CLI. The maintainer declined an MCP bridge for them, and the README says the tools are unavailable during an Antigravity turn.
@@ -51,9 +51,17 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - A rejected `needs_auth` clear is retried a few times with growing delays, and a newer sign-in failure cancels the retry.
 - One limit is accepted. Writing `true` is retried, but if every write fails, the user removes the account and OpenCode restarts, the plugin connects once more.
 
+## Usage overview
+
+- The extension provides OpenChamber's `quota` role (`contributes.service.provides: ["quota"]` with `contributes.quota`) and answers `POST /quota` with `usage.read`.
+- The service runs `agy usage --json` and maps each group's buckets to usage windows. A single bucket keeps its window name (`weekly`); groups that share a name get the group name in the key, so two weekly buckets do not overwrite each other.
+- The service owns no credential: `quota.providers` is empty, and the CLI's own sign-in is the only account. A missing CLI or a signed-out CLI is an `ok: false` card with the CLI's message, not a service failure.
+- Usage lookup uses `PATH`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. `OPENCODE_ANTIGRAVITY_PATH` is not inherited by the service process, so an override outside those folders does not reach the Usage card.
+- The service runs on demand and stops after OpenChamber's quota idle timeout; it never sets `keepRunning`.
+
 ## Manifest
 
-- `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page and no service process.
+- `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page; its usage service is the only process.
 - `engines.openchamber` is `>=2.8.1`. The host test covers 2.8.2.
 
 ## Unverified against the real CLI

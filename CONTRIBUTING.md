@@ -68,8 +68,8 @@ No workflow file changes.
 ### Google Antigravity
 
 - It uses `@openchamber/sdk@2.8.2` and requires OpenChamber 2.8.1 or later.
-- It is an extension that ships an OpenCode plugin through `contributes.opencodePlugin`. It has no page and no service process.
-- Its host test runs in OpenChamber 2.8.2 against the stand-in, with a `PATH` on which `agy` resolves to the stand-in.
+- It is an extension that ships an OpenCode plugin through `contributes.opencodePlugin` and a small Node service through `contributes.service` that reports the CLI's quota to the Usage page. It has no page; the service is the only extra process.
+- Its host test runs in OpenChamber 2.8.2 against the stand-in, with a `PATH` on which `agy` resolves to the stand-in, and checks both the turn flow and the usage report.
 
 ## Screenshots
 

@@ -89,7 +89,7 @@ export const antigravityScenario: HostScenario = {
   },
   assertInstalled(guest) {
     if (guest.id !== 'antigravity' || guest.entry || guest.pageEntry || guest.statusEntry) throw new Error('Antigravity must not contribute panel, page, or status entries.');
-    if (JSON.stringify(guest.capabilities?.requested) !== JSON.stringify(['opencodePlugin'])) throw new Error(`Unexpected Antigravity capabilities: ${JSON.stringify(guest.capabilities?.requested)}`);
+    if (JSON.stringify(guest.capabilities?.requested) !== JSON.stringify(['service', 'opencodePlugin'])) throw new Error(`Unexpected Antigravity capabilities: ${JSON.stringify(guest.capabilities?.requested)}`);
   },
   async verify({ page, evidenceRoot, root }) {
     const failures: string[] = [];
@@ -145,11 +145,32 @@ export const antigravityScenario: HostScenario = {
         await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 30_000 });
       }
     });
+    await check('usage overview', async () => {
+      if (!modelSelected) throw new Error('Antigravity model was not selected');
+      const result = await page.evaluate(async () => {
+        const response = await fetch('/api/quota/ext-antigravity');
+        return { status: response.status, body: await response.json() as unknown };
+      });
+      await writeFile(join(evidenceRoot, 'antigravity-usage.json'), `${JSON.stringify(result, null, 2)}\n`);
+      if (result.status !== 200) throw new Error(`Usage request returned ${result.status}`);
+      const body = result.body as {
+        providerName?: unknown;
+        ok?: unknown;
+        usage?: { windows?: Record<string, { remainingPercent?: unknown; resetAt?: unknown }> };
+      };
+      if (body.providerName !== 'Google Antigravity') throw new Error(`Unexpected usage provider: ${String(body.providerName)}`);
+      const weekly = body.usage?.windows?.weekly;
+      if (body.ok !== true || !weekly) throw new Error(`Usage card has no weekly window: ${JSON.stringify(body)}`);
+      if (weekly.remainingPercent !== 100) throw new Error(`Weekly window reports ${String(weekly.remainingPercent)}% remaining`);
+      if (typeof weekly.resetAt !== 'number') throw new Error('Weekly window has no reset time');
+    });
     await check('fake agent log', async () => {
       const entries = await records(root);
       await writeFile(join(evidenceRoot, 'antigravity-methods.txt'), `${entries.map((entry) => entry.method).join('\n')}\n`);
       const startups = entries.filter((entry) => entry.method === 'startup');
-      if (!startups.length || startups.some((entry) => JSON.stringify(entry.params.argv) !== '["acp"]')) throw new Error('startup argv did not equal ["acp"]');
+      if (!startups.some((entry) => JSON.stringify(entry.params.argv) === '["acp"]')) throw new Error('startup argv did not include ["acp"]');
+      const unexpected = startups.find((entry) => !['["acp"]', '["usage","--json"]'].includes(JSON.stringify(entry.params.argv)));
+      if (unexpected) throw new Error(`unexpected startup argv: ${JSON.stringify(unexpected.params.argv)}`);
       const prompts = entries.filter((entry) => entry.method === 'session/prompt').map((entry) => entry.params.prompt);
       const expected = ['[tool] read it', '[permission:execute] run it'];
       const matches = prompts.length === expected.length && prompts.every((prompt, index) => {

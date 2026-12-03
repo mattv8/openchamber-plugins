@@ -4,7 +4,7 @@ Google Antigravity models appear in OpenChamber's model picker. Each turn runs t
 
 ## Terms and risk
 
-Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through supported interfaces, such as the Agent Client Protocol behind a third-party UI. This extension runs only `agy acp`, never reads the CLI's credentials and never calls Google's APIs itself.
+Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through supported interfaces, such as the Agent Client Protocol behind a third-party UI. This extension runs only `agy acp` for turns and `agy usage` for the usage card, never reads the CLI's credentials and never calls Google's APIs itself.
 
 Google decides how it enforces its terms. At least one user reported a suspension for an ACP wrapper after the terms changed. Use this extension at your own risk.
 
@@ -12,7 +12,7 @@ Antigravity and its mark are Google's. This extension is not affiliated with or 
 
 ## Status
 
-The extension has been tested against a scripted stand-in for the CLI inside OpenCode 2.4.3. Those tests cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts and Providers card appear. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and it has not been run on Windows.
+The extension has been tested against a scripted stand-in for the CLI inside OpenCode 2.4.3. Those tests cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts, Providers card and Usage card appear. The real CLI has run in a protocol check, where it listed its models, and its `agy usage` report has been checked against the Usage card. No turn has run against a working Antigravity account yet, and it has not been run on Windows.
 
 ## Requirements
 
@@ -28,7 +28,9 @@ In **Settings → Extensions → Add extension**, paste this Git URL and choose 
 https://github.com/mattv8/openchamber-plugins.git#antigravity
 ```
 
-Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode. OpenChamber checks that branch for updates and shows **Update available** on the extension's card.
+Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode and start its small local usage service. OpenChamber checks that branch for updates and shows **Update available** on the extension's card.
+
+The service runs `agy usage` when the Usage page refreshes. It receives no keys or tokens and reads only the CLI's usage report. Installing a version that adds it asks for approval once, under **Settings → Extensions**.
 
 Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`. A ZIP install does not update.
 
@@ -48,6 +50,14 @@ Once the CLI has listed its models, **Settings → Providers** shows a Google An
 - If the CLI reports that it is not signed in, the card reads **Sign in again** and tells you to run `agy`. It returns to **Connected** after the CLI next lists its models. A Providers page that is already open shows the change when you reopen it.
 - Removing the account hides Google Antigravity and its models. The plugin does not connect again on its own. To bring it back, open **Settings → Providers → Connect provider**, choose Google Antigravity, and choose **Connect**.
 - Until the CLI has listed its models for the first time, Google Antigravity is not in the Providers grid or the model picker. It is listed under **Connect provider**.
+
+## Usage overview
+
+Once the extension is approved and the CLI is signed in, **Settings → Usage** lists Google Antigravity with the quota the CLI reports. A weekly limit is shown as one row per model group, with the remaining share, the reset time, and the same auto-refresh and work-status options as the built-in providers. The header and Work Status can show it too.
+
+The extension runs `agy usage --json` for this card, on demand, and maps the report to OpenChamber's usage windows. It does not store the CLI's credentials and does not refresh a sign-in for it. If the CLI is missing or not signed in, the card says so and the rest of the extension keeps working.
+
+Usage is read from the CLI's standard locations (`PATH`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`). `OPENCODE_ANTIGRAVITY_PATH` applies to turns; the usage service does not receive it, so put the CLI on `PATH` if it lives elsewhere.
 
 ## Choose a model and effort
 
@@ -108,10 +118,13 @@ Set `OPENCODE_ANTIGRAVITY_PATH` on the OpenCode server to the CLI's full path. W
 - **"Antigravity returned an error. Run agy in a terminal to check the CLI and your account."** Run `agy` and check the CLI and account.
 - **The reply says the service has been disabled for the account.** This message comes from Google. See Terms and risk and appeal with Google.
 - **"Antigravity models only answer chat messages. Pick a different Small Model in Settings → Sessions."** Choose another Small Model in that setting.
+- **The Usage card says the CLI was not found.** The usage service searches `PATH`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. Put `agy` there, or add its folder to the OpenChamber server's `PATH`. `OPENCODE_ANTIGRAVITY_PATH` is not passed to the service.
+- **The Usage card asks you to sign in.** Run `agy` in a terminal and sign in. The service uses the CLI's own sign-in and does not refresh it.
+- **The Usage card shows no windows.** Run `agy usage --json` in a terminal; the card shows the CLI's own error when the report fails.
 
 If a control request to the CLI gets no answer within 30 seconds, the plugin stops that CLI process. The next message starts it again and resumes the conversation.
 
 ## Remove
 
-Remove the extension in **Settings → Extensions**. Its card in **Settings → Providers** goes with it. The CLI stays installed and signed in.
+Remove the extension in **Settings → Extensions**. Its cards in **Settings → Providers** and **Settings → Usage** go with it. The CLI stays installed and signed in.
 

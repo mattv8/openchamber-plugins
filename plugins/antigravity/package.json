@@ -10,6 +10,13 @@
     "engines": { "openchamber": ">=2.8.1" },
     "contributes": {
       "panel": { "id": "antigravity", "name": "Google Antigravity", "icon": "assets/antigravity.svg" },
+      "service": {
+        "entry": "dist/service/index.js",
+        "runtime": "host",
+        "provides": ["quota"],
+        "permissions": { "exec": ["agy"] }
+      },
+      "quota": { "providers": [] },
       "opencodePlugin": "dist/plugin",
       "providerLogos": { "antigravity": "assets/antigravity.svg" },
       "tools": [

@@ -44,6 +44,25 @@ const selected = new Map<string, string>();
 const cancellations = new Map<string, () => void>();
 log("startup", { pid: process.pid, argv: process.argv.slice(2), envNames: Object.keys(process.env) });
 
+if (process.argv[2] === "usage") {
+  const reset = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+  process.stdout.write(`${JSON.stringify({
+    conversation_id: "",
+    status: "SUCCESS",
+    response: `Gemini Models\tWeekly Limit Remaining\t100%\t${reset}\n`,
+    command: {
+      name: "usage",
+      data: {
+        groups: [{
+          name: "Gemini Models",
+          buckets: [{ id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: reset }],
+        }],
+      },
+    },
+  })}\n`);
+  process.exit(0);
+}
+
 const agent = (connection: AgentSideConnection): Agent => {
   const update = (sessionId: string, value: SessionUpdate): Promise<void> => connection.sessionUpdate({ sessionId, update: value });
   const message = (sessionId: string, text: string): Promise<void> => update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } });

@@ -24,6 +24,8 @@ export const antigravityManifest = () => {
       engines: { openchamber: string };
       contributes: {
         panel: { id: string; name: string; icon: string };
+        service: { entry: string; runtime: "host"; provides: ["quota"]; permissions: { exec: string[] } };
+        quota: { providers: string[] };
         opencodePlugin: string;
         providerLogos: { antigravity: string };
         tools: { match: string; name: string; icon: string; subtitle: string; output: string; language?: string }[];
@@ -38,7 +40,14 @@ export const assertAntigravityManifest = async (manifest: unknown): Promise<void
   const result = parse(JSON.stringify(manifest));
   if (!result.ok) throw new Error(`Invalid Antigravity manifest: ${result.code}: ${result.message}`);
   const contributes = result.manifest.contributes;
+  const service = contributes.service;
+  const quota = (contributes as { quota?: { providers?: string[] } }).quota;
   if (!('opencodePlugin' in contributes) || !('providerLogos' in contributes)) throw new Error('Missing Antigravity contributions');
+  if (service?.entry !== 'dist/service/index.js' || service.runtime !== 'host' || service.provides?.join(',') !== 'quota') {
+    throw new Error('Invalid Antigravity usage service');
+  }
+  if (service.permissions?.exec?.join(',') !== 'agy') throw new Error('Invalid Antigravity usage permissions');
+  if (JSON.stringify(quota?.providers) !== '[]') throw new Error('Invalid Antigravity usage providers');
   const matchList = contributes.tools?.map((rule) => rule.match) ?? [];
   const matches = new Set(matchList);
   if (matchList.length !== TOOL_NAMES.length || matches.size !== TOOL_NAMES.length || TOOL_NAMES.some((name) => !matches.has(name))) throw new Error('Invalid Antigravity tool matches');
@@ -92,7 +101,7 @@ const validateFiles = async (directory: string): Promise<void> => {
 };
 
 export const validateAntigravityTree = async (root: string): Promise<void> => {
-  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json', 'dist/plugin/index.js', 'dist/plugin/package.json', 'assets/antigravity.svg']) {
+  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json', 'dist/plugin/index.js', 'dist/plugin/package.json', 'dist/service/index.js', 'assets/antigravity.svg']) {
     if (!existsSync(resolve(root, file))) throw new Error(`Missing release asset: ${file}`);
   }
   const manifest = await Bun.file(resolve(root, 'package.json')).json();
@@ -110,11 +119,18 @@ export const validateAntigravityTree = async (root: string): Promise<void> => {
 export async function buildAntigravity(): Promise<void> {
   const output = resolve(plugin, 'dist');
   await rm(output, { recursive: true, force: true });
-  const result = await Bun.build({
-    entrypoints: [resolve(plugin, 'src/plugin/index.ts')], outdir: resolve(output, 'plugin'),
-    naming: 'index.js', format: 'esm', target: 'node', minify: false, splitting: false,
-  });
-  if (!result.success) throw new Error(`Antigravity bundling failed: ${result.logs.join('\n')}`);
+  const [pluginResult, serviceResult] = await Promise.all([
+    Bun.build({
+      entrypoints: [resolve(plugin, 'src/plugin/index.ts')], outdir: resolve(output, 'plugin'),
+      naming: 'index.js', format: 'esm', target: 'node', minify: false, splitting: false,
+    }),
+    Bun.build({
+      entrypoints: [resolve(plugin, 'src/service/main.ts')], outdir: resolve(output, 'service'),
+      naming: 'index.js', format: 'esm', target: 'node', minify: false, splitting: false,
+    }),
+  ]);
+  if (!pluginResult.success) throw new Error(`Antigravity bundling failed: ${pluginResult.logs.join('\n')}`);
+  if (!serviceResult.success) throw new Error(`Antigravity usage service bundling failed: ${serviceResult.logs.join('\n')}`);
   assertAntigravityImports(await Bun.file(resolve(output, 'plugin/index.js')).text());
   await Bun.write(resolve(output, 'plugin/package.json'), '{ "type": "module" }\n');
   const manifest = antigravityManifest();
