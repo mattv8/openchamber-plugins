@@ -11761,17 +11761,18 @@ var CONNECT_WARNING = LOG_PREFIX + "Could not connect the Antigravity provider i
 var STATUS_WARNING = LOG_PREFIX + "Could not update the Antigravity provider status.";
 var STORAGE_WARNING = LOG_PREFIX + "Could not save the Antigravity provider connection.";
 var DEFAULT_DEADLINE_MS = 1e4;
+var DEFAULT_CLEAR_RETRY_DELAYS_MS = [1000, 5000, 30000];
 function isInstance(value) {
   return typeof value === "object" && value !== null && "withdraw" in value && typeof value.withdraw === "function" && "recovered" in value && typeof value.recovered === "function";
 }
 function isSharedState(value) {
-  return typeof value === "object" && value !== null && "lock" in value && value.lock instanceof Promise && "connectionSeen" in value && typeof value.connectionSeen === "boolean" && "abandoned" in value && typeof value.abandoned === "boolean" && "instances" in value && value.instances instanceof Set && Array.from(value.instances).every(isInstance);
+  return typeof value === "object" && value !== null && "lock" in value && value.lock instanceof Promise && "reservation" in value && (value.reservation === undefined || value.reservation instanceof Promise) && "connectionSeen" in value && typeof value.connectionSeen === "boolean" && "abandoned" in value && typeof value.abandoned === "boolean" && "instances" in value && value.instances instanceof Set && Array.from(value.instances).every(isInstance);
 }
 function sharedState() {
   const current = Reflect.get(globalThis, STATE_KEY);
   if (isSharedState(current))
     return current;
-  const state = { lock: Promise.resolve(), connectionSeen: false, abandoned: false, instances: new Set };
+  const state = { lock: Promise.resolve(), reservation: undefined, connectionSeen: false, abandoned: false, instances: new Set };
   Reflect.set(globalThis, STATE_KEY, state);
   return state;
 }
@@ -11806,6 +11807,33 @@ async function withLock(shared, work) {
 function connectionID(connection) {
   return connection.type === "credential" ? `credential:${connection.id}` : `env:${connection.name}`;
 }
+function createRetry(delays) {
+  let timer;
+  let generation = 0;
+  let index = 0;
+  return {
+    current: () => generation,
+    cancel: () => {
+      generation += 1;
+      index = 0;
+      if (timer)
+        clearTimeout(timer);
+      timer = undefined;
+    },
+    schedule: (expected, run) => {
+      const delay = delays[index];
+      if (expected !== generation || delay === undefined || timer)
+        return;
+      index += 1;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (expected === generation)
+          run();
+      }, delay);
+      timer.unref?.();
+    }
+  };
+}
 function createProviderConnection(options) {
   const integration = options.integration;
   const shared = sharedState();
@@ -11817,6 +11845,9 @@ function createProviderConnection(options) {
   let pendingStatus = Promise.resolve();
   let reported;
   let flagKnown = false;
+  const clearRetry = createRetry(options.clearRetryDelaysMs ?? DEFAULT_CLEAR_RETRY_DELAYS_MS);
+  const flagRetry = createRetry(options.clearRetryDelaysMs ?? DEFAULT_CLEAR_RETRY_DELAYS_MS);
+  let flagWrite;
   const warnings = new Set;
   const warnOnce = (message) => {
     if (warnings.has(message))
@@ -11827,13 +11858,14 @@ function createProviderConnection(options) {
     } catch {}
   };
   const ready = () => enabled && !closed && options.isOwned();
-  const fail = () => {
+  const fail = (warn = true) => {
     if (failure)
       return failure;
     if (!enabled || closed || !integration)
       return Promise.resolve();
     enabled = false;
-    warnOnce(CONNECT_WARNING);
+    if (warn)
+      warnOnce(CONNECT_WARNING);
     failure = (async () => {
       try {
         if (!closed)
@@ -11850,11 +11882,31 @@ function createProviderConnection(options) {
   const saveFlag = async () => {
     if (closed || flagKnown)
       return;
+    if (flagWrite)
+      return flagWrite;
+    const generation = flagRetry.current();
+    flagWrite = (async () => {
+      try {
+        if (shared.reservation) {
+          const settled = await deadline(shared.reservation, options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+          if (settled.expired || closed)
+            throw new Error("Pending reservation did not settle");
+        }
+        await options.storage.set(STORAGE_KEY, true);
+        flagKnown = true;
+        flagRetry.cancel();
+      } catch {
+        warnOnce(STORAGE_WARNING);
+        if (!closed)
+          flagRetry.schedule(generation, () => {
+            saveFlag();
+          });
+      }
+    })();
     try {
-      await options.storage.set(STORAGE_KEY, true);
-      flagKnown = true;
-    } catch {
-      warnOnce(STORAGE_WARNING);
+      await flagWrite;
+    } finally {
+      flagWrite = undefined;
     }
   };
   const enqueueStatus = (work) => {
@@ -11863,54 +11915,75 @@ function createProviderConnection(options) {
     });
     return pendingStatus;
   };
-  const reportStatus = (message) => enqueueStatus(async () => {
-    if (!integration || !ready())
-      return;
-    const connection = await integration.connection.active(PROVIDER_ID);
-    if (!connection)
-      return;
-    shared.connectionSeen = true;
-    if (!flagKnown)
-      saveFlag();
-    if (!ready())
-      return;
-    const id = connectionID(connection);
-    if (reported?.connectionID === id && reported.message === message)
-      return;
-    await integration.connection.status({ integrationID: PROVIDER_ID, connection, status: { status: "needs_auth", message } });
+  const cancelClearRetry = () => {
+    clearRetry.cancel();
+  };
+  const reportStatus = (message) => {
+    cancelClearRetry();
+    return enqueueStatus(async () => {
+      if (!integration || !ready())
+        return;
+      const connection = await integration.connection.active(PROVIDER_ID);
+      if (!connection)
+        return;
+      shared.connectionSeen = true;
+      if (!flagKnown)
+        saveFlag();
+      if (!ready())
+        return;
+      const id = connectionID(connection);
+      if (reported?.connectionID === id && reported.message === message)
+        return;
+      await integration.connection.status({ integrationID: PROVIDER_ID, connection, status: { status: "needs_auth", message } });
+      if (!closed)
+        reported = { connectionID: id, message };
+    });
+  };
+  const scheduleClearRetry = (generation) => {
     if (!closed)
-      reported = { connectionID: id, message };
-  });
-  const clearStatus = () => enqueueStatus(async () => {
-    if (!integration || !ready())
+      clearRetry.schedule(generation, () => {
+        clearStatus(generation);
+      });
+  };
+  const clearStatus = (generation) => enqueueStatus(async () => {
+    if (!integration || !ready() || generation !== clearRetry.current())
       return;
-    const active = await integration.connection.active(PROVIDER_ID);
-    if (!active || !ready() || !reported && active.status === undefined)
-      return;
-    await integration.connection.status({ integrationID: PROVIDER_ID, connection: active, status: undefined });
-    if (!closed)
-      reported = undefined;
+    try {
+      const active = await integration.connection.active(PROVIDER_ID);
+      if (!active || !ready() || generation !== clearRetry.current() || !reported && active.status === undefined) {
+        if (generation === clearRetry.current())
+          cancelClearRetry();
+        return;
+      }
+      await integration.connection.status({ integrationID: PROVIDER_ID, connection: active, status: undefined });
+      if (!closed)
+        reported = undefined;
+      if (generation === clearRetry.current())
+        cancelClearRetry();
+    } catch {
+      warnOnce(STATUS_WARNING);
+      scheduleClearRetry(generation);
+    }
   });
   const instance = {
     withdraw: () => {
       fail();
     },
     recovered: () => {
-      clearStatus();
+      cancelClearRetry();
+      clearStatus(clearRetry.current());
     }
   };
   const readConnection = async (valid) => {
-    if (!integration)
-      return { flag: false, active: undefined };
-    const flag = await options.storage.get(STORAGE_KEY) === true;
-    if (flag)
+    const record = await options.storage.get(STORAGE_KEY);
+    if (record === true)
       flagKnown = true;
-    if (!valid())
-      return { flag, active: undefined };
+    if (!integration || !valid())
+      return { record, active: undefined };
     const active = await integration.connection.active(PROVIDER_ID);
     if (active)
       shared.connectionSeen = true;
-    return { flag, active };
+    return { record, active };
   };
   const connect = async () => {
     if (!integration || !ready())
@@ -11918,6 +11991,16 @@ function createProviderConnection(options) {
     await integration.connect.external({ integrationID: PROVIDER_ID, methodID: METHOD_ID });
     shared.connectionSeen = true;
     saveFlag();
+  };
+  const reserveFlag = async () => {
+    const write = options.storage.set(STORAGE_KEY, "pending");
+    shared.reservation = write;
+    try {
+      await write;
+    } finally {
+      if (shared.reservation === write)
+        shared.reservation = undefined;
+    }
   };
   const abandon = () => {
     shared.abandoned = true;
@@ -11929,6 +12012,17 @@ function createProviderConnection(options) {
       return {};
     if (shared.abandoned)
       return { abandoned: true };
+    if (shared.reservation) {
+      try {
+        const settled = await deadline(shared.reservation, options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+        if (settled.expired)
+          return { failed: true };
+      } catch {
+        return { failed: true };
+      }
+      if (!ready())
+        return {};
+    }
     let valid = true;
     const reads = await deadline(readConnection(() => valid && ready()), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
     if (reads.expired) {
@@ -11937,18 +12031,47 @@ function createProviderConnection(options) {
     }
     if (!ready())
       return {};
-    const { flag, active } = reads.value;
+    const { record, active } = reads.value;
     if (active) {
-      if (!flag)
+      if (record !== true)
         saveFlag();
       return { active };
     }
-    if (shared.connectionSeen || flag) {
-      if (shared.connectionSeen && !flag)
+    if (shared.connectionSeen || record === true) {
+      if (shared.connectionSeen && record !== true)
         saveFlag();
       return {};
     }
-    const written = await deadline(connect(), options.connectDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (record !== "pending") {
+      try {
+        const reserved = await deadline(reserveFlag(), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+        if (reserved.expired) {
+          warnOnce(STORAGE_WARNING);
+          return { storageFailed: true };
+        }
+      } catch {
+        warnOnce(STORAGE_WARNING);
+        return { storageFailed: true };
+      }
+    }
+    if (!ready())
+      return {};
+    const rechecked = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    if (rechecked.expired)
+      return { failed: true };
+    if (rechecked.value) {
+      shared.connectionSeen = true;
+      saveFlag();
+      return { active: rechecked.value };
+    }
+    if (!ready() || shared.connectionSeen)
+      return {};
+    let written;
+    try {
+      written = await deadline(connect(), options.connectDeadlineMs ?? DEFAULT_DEADLINE_MS);
+    } catch {
+      return { failed: true };
+    }
     if (written.expired) {
       shared.abandoned = true;
       return { abandoned: true };
@@ -11981,7 +12104,7 @@ function createProviderConnection(options) {
             editor.method.update({ integrationID: PROVIDER_ID, method: { id: METHOD_ID, type: "external", label: "Antigravity CLI sign-in" } });
           } catch {
             queueMicrotask(() => {
-              registrationReady.then(fail);
+              registrationReady.then(() => fail());
             });
             return;
           }
@@ -12034,6 +12157,10 @@ function createProviderConnection(options) {
         await fail();
         return;
       }
+      if (outcome.storageFailed) {
+        await fail(false);
+        return;
+      }
       if (outcome.failed) {
         await fail();
         return;
@@ -12055,6 +12182,8 @@ function createProviderConnection(options) {
     },
     close: () => {
       closed = true;
+      cancelClearRetry();
+      flagRetry.cancel();
       shared.instances.delete(instance);
     }
   };

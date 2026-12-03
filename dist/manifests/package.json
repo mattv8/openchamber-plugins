@@ -1,6 +1,6 @@
 {
   "name": "@openchamber-plugin/antigravity",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Runs Google Antigravity models through the Antigravity CLI on this computer.",
   "type": "module",
   "openchamber": {
