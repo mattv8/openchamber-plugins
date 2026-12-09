@@ -74,7 +74,7 @@ For GitHub remotes, the hover card shows the author's GitHub username and avatar
 Google Antigravity's models appear in OpenChamber's model picker. Each reply comes from the Antigravity CLI (`agy`) running on your computer, with its own sign-in, tools and conversation.
 
 > [!WARNING]
-> **Preview.** The plugin's tests run against a scripted stand-in for the CLI, in OpenCode 2.4.3 and OpenChamber 2.8.2. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and the plugin has not been tried on Windows.
+> **Preview.** The plugin's tests run against a scripted stand-in for the CLI, in OpenCode 2.4.3 and 2.4.5 and OpenChamber 2.8.2. With the real CLI and a signed-in account it has run in OpenChamber 2.9.0 with OpenCode 2.4.5. It has not been tried on Windows.
 >
 > **Google's terms.** Section 6 of [Antigravity's terms](https://antigravity.google/terms) permits running the unmodified CLI through its supported interfaces, such as the Agent Client Protocol behind a third-party UI. This plugin runs only `agy acp` and never reads the CLI's credentials. Google decides how it enforces its terms, and at least one person reported a suspended Antigravity account after using a similar wrapper. The terms say a suspension does not affect the rest of your Google account. Use the plugin at your own risk. It is not made or endorsed by Google.
 >
@@ -117,7 +117,7 @@ Orchestrator entries pair two models. The planner named in brackets plans and re
 
 The picker shows each model's context size as the CLI reports it. A model the CLI has not answered with yet shows 1M. The Work Status panel shows how full the CLI's context is, up to about three quarters of the window. The plugin stops the reading there because OpenCode would otherwise compact the session, and compacting cannot shrink the CLI's own context. Until the CLI reports a fill for a session, the reading stays near 0%.
 
-The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read**, **Edit** and **Shell**, each with the file or command it worked on. The header above the rows counts every call as a command. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use. A rule set to ask shows a prompt, and the CLI waits for your answer.
+The CLI works with its own tools. Its tool calls show in the chat as rows such as **Read**, **Edit** and **Shell**, each with the file or command it worked on. The header above the rows counts every call as a command. When the CLI wants to edit files or run a command, the plugin checks the permission rules your other models use, the way OpenCode checks its own tools; the [plugin's README](plugins/antigravity/README.md#permissions) lists the few differences. A file outside the project first asks for access to its folder, and a command is checked part by part. A rule set to ask shows a prompt, and the CLI waits for your answer.
 
 <img src=".github/screenshots/antigravity-permission.png" width="759" alt="A permission prompt asking to run bun test tests/parse.test.ts, with Deny, Always and Allow once">
 

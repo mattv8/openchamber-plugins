@@ -12,11 +12,11 @@ Antigravity and its mark are Google's. This extension is not affiliated with or 
 
 ## Status
 
-The extension has been tested against a scripted stand-in for the CLI inside OpenCode 2.4.3. Those tests cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts and Providers card appear. The real CLI has only run in a protocol check, where it listed its models. No turn has run against a working Antigravity account yet, and it has not been run on Windows.
+The extension's tests run against a scripted stand-in for the CLI inside OpenCode 2.4.3 and 2.4.5. They cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts and Providers card appear. With the real CLI and a signed-in account, it has run in OpenChamber 2.9.0 with OpenCode 2.4.5: choosing models and effort, replies, reads, edits and commands inside and outside the project, permission prompts, feedback on a denied command, stop and resume, and the Providers card. It has not been run on Windows.
 
 ## Requirements
 
-- OpenChamber 2.8.1 or later. The plugin has been tested with OpenCode 2.4.3.
+- OpenChamber 2.8.1 or later. The plugin has been tested with OpenCode 2.4.3 and 2.4.5.
 - The Antigravity CLI installed and signed in.
 - OpenChamber starts OpenCode itself, which is the default. If OpenChamber connects to an OpenCode it did not start, the extension's entry in **Settings → Extensions** offers **Add to global config**. This loads the plugin into that OpenCode when it runs on the same machine.
 
@@ -84,13 +84,30 @@ Session titles and compaction summaries are made locally without a model. Compac
 
 ## Permissions
 
-The CLI stays in its default mode, which asks before edits and commands. Each request is checked against the current agent's OpenChamber permission rules: `edit`, `shell`, `read`, `grep`, `webfetch`, or `antigravity` for anything else. A rule that asks opens a prompt. Declining without feedback ends the turn. Rejecting with feedback tells the agent no, and the agent continues. "Always" saves the rule in OpenChamber for the project.
+The CLI stays in its default mode. In our runs it asked before edits, before commands, and before reading a file outside its project. The plugin answers each request with the checks OpenCode makes for its own tools, against the current agent's permission rules. A rule that asks opens a prompt, and "Always" saves a rule in OpenChamber for the project.
 
-A request without an "allow once" choice is refused without asking you. A turn without an identifiable agent is refused.
+- A file outside the session's folder and the project first asks for access to its folder (`external_directory`, shown as "Access files outside the project"). "Always" allows that folder, or the whole repository it is in.
+- Then a read asks `read`, and an edit asks `edit`. "Always" allows every read, or every edit, as it does in OpenCode.
+- OpenCode's own command scanner splits a command into its parts. One `shell` prompt lists them, each part is checked against your rules on its own, and "Always" saves each part's prefix, such as `git status *`. A `cd` into a folder outside the project first asks for access to that folder. As in OpenCode, paths among a command's arguments are not checked, so `ls ../other` asks only `shell`.
+- A command the scanner cannot read, such as one with an unclosed quote, asks for access to every folder, after any outside folder the request names, and then `shell` for the whole command, without "Always". If your rules deny any shell command, it is refused without asking.
+- In our runs the CLI searched, listed and fetched with commands, which are checked as commands. A search or fetch request of its own is refused, because the plugin cannot see its search term or URL.
+- Anything else asks `antigravity`.
+
+Where the plugin differs from OpenCode:
+
+- A path the CLI reports in resolved form, such as `/private/var/...` for a project under `/var/...`, still counts as inside, unless part of it is a dangling symlink.
+- Paths a command request lists as its locations are checked like files. OpenCode checks only a command's working directory and `cd` targets, and the CLI has listed none in our runs.
+- The refusal of a command the scanner cannot read looks only at the agent's and the session's rules, so it can refuse where OpenCode would ask.
+- Search and fetch requests of the CLI's own are refused, and so is any request whose locations or path name a URL (`scheme://...`).
+- An edit prompt names the file but does not preview the change.
+
+Declining without feedback ends the turn. Feedback you type when rejecting goes to the CLI word for word as your next message in the same turn, and the CLI answers it. OpenChamber's prompt has no feedback field yet; OpenCode's terminal interface has one. The reason a deny rule gives is not sent.
+
+A request without an "allow once" choice is refused without asking you. A turn without an identifiable agent is refused. When the plugin refuses a command, search, fetch or URL target on its own, OpenCode's log says why.
 
 When you stop a turn while a permission request is open, the plugin tries to close that request by answering it "once". The answer allows nothing: the turn is already stopped and the CLI was already told the request was cancelled. The session's next turn waits up to three seconds for that cleanup.
 
-The extension never selects "always allow" inside the CLI. The CLI's own settings decide what it does without asking, including reading and searching.
+The extension never selects "always allow" inside the CLI. The CLI's own settings decide what it does without asking, including reading and searching inside its project.
 
 ## The CLI's environment and path
 
