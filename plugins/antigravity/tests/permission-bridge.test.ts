@@ -223,3 +223,27 @@ test("unknown searches and fetches warn and deny without assertions", async () =
     }
   }
 });
+
+test("URL-shaped targets deny without policy reads or assertions and log no request content", async () => {
+  const calls: RequestPermissionRequest["toolCall"][] = [
+    { toolCallId: "tool", kind: "other", locations: [{ path: "https://example.com/private" }] },
+    { toolCallId: "tool", kind: "read", rawInput: { Path: "https://example.com/private" } },
+    { toolCallId: "tool", kind: "execute", locations: [{ path: "https://example.com/private" }], rawInput: { CommandLine: "echo '" } },
+  ];
+  let reads = 0;
+  let assertions = 0;
+  const warnings: string[] = [];
+  const ask = createPermissionBridge(fake({ async assert() { assertions++; } }), {
+    ...context, rules: async () => { reads++; return []; },
+  }, { warn: (message) => warnings.push(message) });
+  for (const toolCall of calls) {
+    expect(await ask({ ...input, request: { ...request, toolCall } }, new AbortController().signal)).toBe("denied");
+  }
+  expect(reads).toBe(0);
+  expect(assertions).toBe(0);
+  expect(warnings).toHaveLength(3);
+  for (const warning of warnings) {
+    expect(warning).toContain("not a file path");
+    expect(warning).not.toContain("example.com");
+  }
+});

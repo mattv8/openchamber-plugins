@@ -36,6 +36,10 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
   const input = typeof call.rawInput === "object" && call.rawInput !== null ? call.rawInput as Record<string, unknown> : {};
   const paths = (call.locations ?? []).map((location) => location.path).filter(Boolean);
   if (typeof input.Path === "string" && input.Path) paths.push(input.Path);
+  // A one-letter scheme is a Windows drive (`C://dir`), not a URL.
+  if (paths.some((value) => /^[A-Za-z][A-Za-z0-9+.-]+:\/\//.test(value))) {
+    return { kind: "refused", reason: "unsupported-target" };
+  }
   const checks: PlannedCheck[] = [];
 
   if (kind === "search" || kind === "fetch") {
