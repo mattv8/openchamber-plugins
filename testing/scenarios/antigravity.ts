@@ -84,14 +84,19 @@ export const antigravityScenario: HostScenario = {
   },
   async prepareFixture(root) {
     const fixture = await createGitFixture(root);
-    await writeFile(join(fixture, 'opencode.json'), JSON.stringify({ permissions: [{ action: 'shell', resource: '*', effect: 'ask' }] }));
+    await mkdir(join(dirname(fixture), 'outside'), { recursive: true });
+    await writeFile(join(dirname(fixture), 'outside', 'info.txt'), 'outside fixture\n');
+    await writeFile(join(fixture, 'opencode.json'), JSON.stringify({ permissions: [
+      { action: 'shell', resource: '*', effect: 'ask' },
+      { action: 'external_directory', resource: '*', effect: 'ask' },
+    ] }));
     return fixture;
   },
   assertInstalled(guest) {
     if (guest.id !== 'antigravity' || guest.entry || guest.pageEntry || guest.statusEntry) throw new Error('Antigravity must not contribute panel, page, or status entries.');
     if (JSON.stringify(guest.capabilities?.requested) !== JSON.stringify(['opencodePlugin'])) throw new Error(`Unexpected Antigravity capabilities: ${JSON.stringify(guest.capabilities?.requested)}`);
   },
-  async verify({ page, evidenceRoot, root }) {
+  async verify({ page, evidenceRoot, root, fixture }) {
     const failures: string[] = [];
     await mkdir(evidenceRoot, { recursive: true });
     const check = async (name: string, action: () => Promise<void>) => {
@@ -134,6 +139,60 @@ export const antigravityScenario: HostScenario = {
       await page.getByText('Permission required', { exact: false }).first().waitFor({ timeout: 60_000 });
       await page.getByRole('button', { name: /^Allow once/ }).first().click({ timeout: 30_000 });
       await page.getByText('permission: allow_once', { exact: false }).first().waitFor({ timeout: 60_000 });
+    });
+    const sessionResponse = await page.request.get(new URL(`/api/session?directory=${encodeURIComponent(fixture)}`, page.url()).toString());
+    const sessionPayload: unknown = await sessionResponse.json();
+    const sessionData = Array.isArray(sessionPayload) ? sessionPayload : (sessionPayload as { data?: unknown }).data;
+    const sessionId = Array.isArray(sessionData) ? sessionData.find((entry) => entry.title === 'Antigravity verification')?.id as string | undefined : undefined;
+    const pending = async () => {
+      if (!sessionId) throw new Error(`Fixture session not found: ${JSON.stringify(sessionPayload)}`);
+      const response = await page.request.get(new URL(`/api/session/${encodeURIComponent(sessionId)}/permission?directory=${encodeURIComponent(fixture)}`, page.url()).toString());
+      if (!response.ok()) throw new Error(`Permission list returned ${response.status()}`);
+      const payload: unknown = await response.json();
+      const data = Array.isArray(payload) ? payload : (payload as { data?: unknown }).data;
+      if (!Array.isArray(data)) throw new Error(`Unexpected permission list: ${JSON.stringify(payload)}`);
+      return data as Array<{ id: string; action: string; resources: string[]; save: string[] }>;
+    };
+    const request = async (permission: string, patterns: string[]) => {
+      const requests = await pending();
+      const item = requests[0];
+      if (requests.length !== 1 || !item || item.action !== permission || JSON.stringify(item.resources) !== JSON.stringify(patterns)) {
+        throw new Error(`Unexpected pending permission: ${JSON.stringify(requests)}`);
+      }
+      return item;
+    };
+    const external = async (screenshot: string) => {
+      await page.getByText('Access files outside the project', { exact: false }).last().waitFor({ timeout: 60_000 });
+      const item = await request('external_directory', [`${join(dirname(fixture), 'outside')}/*`]);
+      if (item.save.length !== 1 || !item.save[0]?.endsWith('/*')) throw new Error(`Unexpected save patterns: ${JSON.stringify(item.save)}`);
+      await page.screenshot({ path: join(evidenceRoot, screenshot), fullPage: true });
+      await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
+    };
+    await check('outside read', async () => {
+      await send('[agy-read:../outside/info.txt] read outside');
+      await external('antigravity-outside-read.png');
+      await page.getByText('permission: allow_once', { exact: false }).nth(1).waitFor({ timeout: 60_000 });
+      if ((await pending()).length) throw new Error('Unexpected second permission after outside read');
+    });
+    await check('outside command', async () => {
+      await send('[agy-run:cd ../outside && ls] list outside');
+      await external('antigravity-outside-command.png');
+      await page.getByText('Permission required', { exact: false }).last().waitFor({ timeout: 60_000 });
+      await request('shell', ['ls']);
+      await page.screenshot({ path: join(evidenceRoot, 'antigravity-outside-shell.png'), fullPage: true });
+      await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
+      await page.getByText('permission: allow_once', { exact: false }).nth(2).waitFor({ timeout: 60_000 });
+    });
+    await check('deny feedback', async () => {
+      await send('[agy-run:rm -rf build] clean up');
+      await page.getByText('Permission required', { exact: false }).last().waitFor({ timeout: 60_000 });
+      const item = await request('shell', ['rm -rf build']);
+      await page.screenshot({ path: join(evidenceRoot, 'antigravity-deny-feedback.png'), fullPage: true });
+      const response = await page.request.post(new URL(`/api/session/${encodeURIComponent(sessionId!)}/permission/${encodeURIComponent(item.id)}/reply?directory=${encodeURIComponent(fixture)}`, page.url()).toString(), {
+        data: { decision: 'reject', message: 'Leave the build folder alone.' },
+      });
+      if (!response.ok()) throw new Error(`Permission reply returned ${response.status()}`);
+      await page.getByText('echo: Leave the build folder alone.', { exact: false }).waitFor({ timeout: 60_000 });
     });
     await check('provider card', async () => {
       if (!modelSelected) throw new Error('Antigravity model was not selected');
@@ -193,7 +252,7 @@ export const antigravityScenario: HostScenario = {
       const startups = entries.filter((entry) => entry.method === 'startup');
       if (!startups.length || startups.some((entry) => JSON.stringify(entry.params.argv) !== '["acp"]')) throw new Error('startup argv did not equal ["acp"]');
       const prompts = entries.filter((entry) => entry.method === 'session/prompt').map((entry) => entry.params.prompt);
-      const expected = ['[tool] read it', '[permission:execute] run it'];
+      const expected = ['[tool] read it', '[permission:execute] run it', '[agy-read:../outside/info.txt] read outside', '[agy-run:cd ../outside && ls] list outside', '[agy-run:rm -rf build] clean up', 'Leave the build folder alone.'];
       const matches = prompts.length === expected.length && prompts.every((prompt, index) => {
         if (!Array.isArray(prompt) || prompt.length !== 1) return false;
         const part: unknown = prompt[0];
