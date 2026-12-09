@@ -39,6 +39,8 @@ interface StartOptions {
   readonly agentMode?: string;
   readonly discoveryDelaysMs?: readonly number[];
   readonly existingConnection?: boolean;
+  readonly withoutIntegration?: boolean;
+  readonly removedConnection?: boolean;
 }
 interface Started { readonly fake: FakeContext; readonly logPath: string; readonly warnings: string[]; readonly cleanup: Cleanup | undefined }
 
@@ -97,7 +99,7 @@ function runtimeFor(options: StartOptions, logPath: string, statePath: string, w
 function seedFor(options: StartOptions): Seed {
   const cached = (options.cache ?? []).length === 0 ? {} : { [MODEL_KEY]: CACHE_STORED };
   const carried = options.carry === undefined ? {} : Object.fromEntries(options.carry.storage);
-  return { ...cached, ...carried };
+  return { ...cached, ...carried, ...(options.removedConnection ? { providerConnected: true } : {}) };
 }
 
 async function start(options: StartOptions = {}): Promise<Started> {
@@ -106,6 +108,7 @@ async function start(options: StartOptions = {}): Promise<Started> {
   const warnings: string[] = [];
   const fake = createFakeContext({
     directory: dir,
+    ...(options.withoutIntegration ? { withoutIntegration: true } : {}),
     ...(options.workspaceID === undefined ? {} : { workspaceID: options.workspaceID }),
     ...(options.hangRemoveKey === undefined ? {} : { hangRemoveKey: options.hangRemoveKey }),
     ...(options.failGetKey === undefined ? {} : { failGetKey: options.failGetKey }),
@@ -306,11 +309,37 @@ test("offers no provider and sets no title without a binary or cached models", a
 test("offers cached models grouped into one model with effort variants", async () => {
   const { fake } = await start({ binary: { present: false }, cache: CACHE });
   const [added] = fake.runTransform();
-  expect(added?.info).toEqual({ id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE });
+  expect(added?.info).toEqual({ id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE });
   expect(added?.models.map((model) => model.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator"]);
   expect(added?.models[0]?.name).toBe("Gemini 4 Neon");
   expect(added?.models[0]?.variants.map((variant) => variant.id)).toEqual(["low", "high"]);
   expect(added?.models[1]?.variants).toEqual([]);
+});
+
+test("a removed account leaves the enabled provider and models listed", async () => {
+  const { fake } = await start({ cache: CACHE, removedConnection: true });
+  await idle();
+  const [provider] = fake.runTransform();
+  expect(provider?.info.activation).toBe("enabled");
+  expect(fake.integration.listed()).toBe(true);
+  expect(provider?.models.length).toBeGreaterThan(0);
+  expect(fake.integration.connectCalls).toHaveLength(0);
+  expect(fake.integration.registered()).toBe(true);
+});
+
+test("an older host without integration still lists the enabled provider", async () => {
+  const { fake } = await start({ cache: CACHE, withoutIntegration: true });
+  const [provider] = fake.runTransform();
+  expect(provider?.info.activation).toBe("enabled");
+  expect(fake.integration.listed()).toBe(true);
+  expect(provider?.models.length).toBeGreaterThan(0);
+});
+
+test("the fake host lists a provider only after it is offered", async () => {
+  const { fake } = await start({ cache: CACHE, catalog: false });
+  expect(fake.integration.listed()).toBe(false);
+  fake.runTransform();
+  expect(fake.integration.listed()).toBe(true);
 });
 
 test("cached models connect the provider after the catalog is built", async () => {

@@ -93,7 +93,7 @@ function offerProvider(editor: ProviderEditor, state: ProviderState, hasBinary: 
     return toModelInfo(group, window);
   });
   editor.add({
-    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE },
+    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE },
     models,
   });
 }

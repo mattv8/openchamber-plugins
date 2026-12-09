@@ -134,6 +134,8 @@ test("reports and clears sign-in status without creating another connection", as
   await connection.signedIn();
   await connection.signInNeeded("Sign in");
   expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: "Sign in" });
+  await connection.signedIn();
+  expect(fake.integration.connections[0]?.status).toBeUndefined();
   fake.integration.hideActiveStatus(true);
   await connection.signedIn();
   expect(fake.integration.connections[0]?.status).toBeUndefined();
@@ -164,7 +166,7 @@ test("another instance clears the status reported before models arrive", async (
   expect(firstHost.integration.connections[0]?.status).toBeUndefined();
 });
 
-test("withdraws the integration after connection failure", async () => {
+test("keeps the integration after connection failure", async () => {
   const { fake, warnings, make } = setup();
   fake.integration.failConnect(true);
   const connection = make();
@@ -172,8 +174,99 @@ test("withdraws the integration after connection failure", async () => {
   await connection.signedIn();
   await connection.signedIn();
   expect(warnings).toEqual(["[openchamber-antigravity] Could not connect the Antigravity provider in OpenCode."]);
-  expect(fake.integration.methods).toEqual([]);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.methods).toHaveLength(1);
+  expect(fake.integration.connectCalls).toHaveLength(1);
+  await connection.ownershipChanged();
+  expect(fake.integration.registered()).toBe(true);
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  await connection.signedIn();
+  await waitUntil(() => fake.storage.get("providerConnected") === true);
+  await connection.signInNeeded("Sign in");
+  expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: "Sign in" });
+  await connection.signedIn();
+  expect(fake.integration.connections[0]?.status).toBeUndefined();
+  expect(fake.integration.connectCalls).toHaveLength(1);
+});
+
+test("a failed read can retry on the next model list", async () => {
+  const { fake, make } = setup();
+  fake.failReads("providerConnected");
+  const connection = make();
+  await connection.register();
+  await connection.signedIn();
+  fake.failReads(undefined);
+  await connection.signedIn();
+  expect(fake.integration.connections).toHaveLength(1);
+});
+
+test("ownership replay is retried after the host recovers", async () => {
+  const fake = createFakeContext({ directory: "/project" });
+  let owned = false;
+  const warnings: string[] = [];
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: (message) => { warnings.push(message); }, isOwned: () => owned });
+  await connection.register();
+  owned = true;
+  fake.integration.failIntegrationReload(true);
+  await connection.ownershipChanged();
+  fake.integration.failIntegrationReload(false);
+  await connection.signedIn();
+  await connection.signedIn();
+  expect(fake.integration.registered()).toBe(true);
+  expect(warnings).toHaveLength(1);
+});
+
+test("a method update failure is replayed on the next model list", async () => {
+  const { fake, make } = setup();
+  fake.integration.failMethod(true);
+  const connection = make();
+  await connection.register();
+  fake.integration.failMethod(false);
+  await connection.signedIn();
+  expect(fake.integration.registered()).toBe(true);
+});
+
+test("a storage read failure does not prevent status recovery", async () => {
+  const { fake, make } = setup();
+  fake.integration.failConnect(true);
+  const connection = make();
+  await connection.register();
+  await connection.signedIn();
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  await connection.signInNeeded("Sign in");
+  fake.failReads("providerConnected");
+  await connection.signedIn();
+  expect(fake.integration.connections[0]?.status).toBeUndefined();
+});
+
+test("an older model list cannot clear a newer authentication failure", async () => {
+  const { fake, make } = setup();
+  fake.integration.seedConnection({ type: "credential", id: "manual", label: "Manual", method: "external" });
+  const connection = make();
+  await connection.register();
+  const gate = barrier();
+  fake.holdReads("providerConnected", gate.until, gate.enter);
+  const recovery = connection.signedIn();
+  await gate.entered;
+  await connection.signInNeeded("Sign in");
+  gate.release();
+  await recovery;
+  expect(fake.integration.connections[0]?.status).toEqual({ status: "needs_auth", message: "Sign in" });
+});
+
+test("concurrent model lists coalesce a failed owed replay", async () => {
+  const fake = createFakeContext({ directory: "/project", seed: { providerConnected: true } });
+  let owned = false;
+  const connection = createProviderConnection({ integration: fake.context.integration, storage: fake.context.storage, warn: () => {}, isOwned: () => owned });
+  await connection.register();
+  owned = true;
+  fake.integration.failIntegrationReload(true);
+  await connection.ownershipChanged();
+  await Promise.all(Array.from({ length: 8 }, () => connection.signedIn()));
+  expect(fake.integration.reloadCalls).toBeLessThanOrEqual(2);
+  fake.integration.failIntegrationReload(false);
+  await Promise.all(Array.from({ length: 8 }, () => connection.signedIn()));
+  expect(fake.integration.reloadCalls).toBe(3);
+  expect(fake.integration.registered()).toBe(true);
 });
 
 test("does nothing on an older host without integration", async () => {
@@ -184,7 +277,7 @@ test("does nothing on an older host without integration", async () => {
   await connection.signedIn();
   await connection.signInNeeded("Sign in");
   expect(fake.integration.connections).toEqual([]);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.listed()).toBe(false);
 });
 
 test("does nothing when an older host lacks an integration function", async () => {
@@ -199,7 +292,7 @@ test("does nothing when an older host lacks an integration function", async () =
   expect(fake.integration.connections).toEqual([]);
   expect(fake.integration.methods).toEqual([]);
   expect(warnings).toEqual([]);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.listed()).toBe(false);
 });
 
 test("a rejected registration fails open without rejecting setup", async () => {
@@ -211,16 +304,16 @@ test("a rejected registration fails open without rejecting setup", async () => {
   expect(fake.integration.methods).toEqual([]);
   expect(fake.integration.connections).toEqual([]);
   expect(warnings).toHaveLength(1);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.listed()).toBe(false);
 });
 
-test("failed storage and active reads withdraw their integration", async () => {
+test("failed storage and active reads keep their integration", async () => {
   const storageFailure = setup();
   storageFailure.fake.failReads("providerConnected");
   const first = storageFailure.make();
   await first.register();
   await first.signedIn();
-  expect(storageFailure.fake.integration.gated()).toBe(false);
+  expect(storageFailure.fake.integration.registered()).toBe(true);
   expect(storageFailure.warnings).toHaveLength(1);
 
   const activeFailure = setup();
@@ -228,11 +321,11 @@ test("failed storage and active reads withdraw their integration", async () => {
   const second = activeFailure.make();
   await second.register();
   await second.signedIn();
-  expect(activeFailure.fake.integration.gated()).toBe(false);
-  expect(activeFailure.warnings).toHaveLength(1);
+  expect(activeFailure.fake.integration.registered()).toBe(true);
+  expect(activeFailure.warnings).toHaveLength(2);
 });
 
-test("failed flag writes prevent auto-connection and withdraw the integration", async () => {
+test("failed flag writes prevent auto-connection and retain the integration", async () => {
   const { fake, warnings, make } = setup();
   fake.failWrites("providerConnected");
   const connection = make();
@@ -242,7 +335,7 @@ test("failed flag writes prevent auto-connection and withdraw the integration", 
   expect(fake.integration.connections).toHaveLength(0);
   expect(fake.integration.connectCalls).toHaveLength(0);
   expect(warnings.filter((message) => message.includes("save the Antigravity provider connection"))).toHaveLength(1);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.registered()).toBe(true);
 });
 
 test("a rejected status is logged once and leaves the connection available", async () => {
@@ -256,7 +349,7 @@ test("a rejected status is logged once and leaves the connection available", asy
   expect(warnings).toHaveLength(1);
   expect(fake.integration.connections).toHaveLength(1);
   expect(fake.integration.methods).toHaveLength(1);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.registered()).toBe(true);
 });
 
 test("a throwing warning does not reject a failure or prevent later calls", async () => {
@@ -266,10 +359,10 @@ test("a throwing warning does not reject a failure or prevent later calls", asyn
   await connection.register();
   await expect(connection.signedIn()).resolves.toBeUndefined();
   await expect(connection.signedIn()).resolves.toBeUndefined();
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.registered()).toBe(true);
 });
 
-test("a rejected integration reload disables later connection attempts", async () => {
+test("a rejected integration reload leaves registration and connecting available", async () => {
   const { fake, warnings, make } = setup();
   const connection = make();
   await connection.register();
@@ -277,23 +370,24 @@ test("a rejected integration reload disables later connection attempts", async (
   await connection.ownershipChanged();
   await connection.signedIn();
   expect(warnings).toHaveLength(1);
-  expect(fake.integration.connections).toHaveLength(0);
-  expect(fake.integration.methods).toEqual([]);
-  expect(fake.disposed).toContain("integration");
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.connections).toHaveLength(1);
+  expect(fake.integration.registered()).toBe(true);
+  expect(fake.disposed).not.toContain("integration");
 });
 
-test("a method registration error withdraws after the callback returns", async () => {
-  const { fake, make } = setup();
-  const gate = barrier();
+test("a method registration error stops connecting without reloading", async () => {
+  const { fake, make, warnings } = setup();
   fake.integration.failMethod(true);
-  fake.integration.holdIntegrationReload(gate.until, gate.enter);
   const connection = make();
   await connection.register();
-  await gate.entered;
   expect(fake.integration.reloadsDuringTransform).toBe(0);
-  expect(fake.integration.gated()).toBe(false);
-  gate.release();
+  expect(fake.integration.reloadCalls).toBe(0);
+  await connection.signedIn();
+  expect(fake.integration.connectCalls).toHaveLength(0);
+  expect(warnings).toHaveLength(1);
+  fake.integration.failMethod(false);
+  await connection.ownershipChanged();
+  expect(fake.integration.registered()).toBe(true);
 });
 
 test("a sign-in failure observes a connection even if it is later removed", async () => {
@@ -509,7 +603,7 @@ test("a failed flag reservation prevents connection but permits it after restart
   await a.register();
   await a.signedIn();
   expect(first.integration.connectCalls).toHaveLength(0);
-  expect(first.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
   const fresh = restart();
   const b = make(fresh);
   await b.register();
@@ -526,7 +620,7 @@ test("a late pending write after its deadline is resumed after restart", async (
   await a.register();
   await a.signedIn();
   expect(first.integration.connectCalls).toHaveLength(0);
-  expect(first.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
   gate.release();
   await waitUntil(() => first.storage.get("providerConnected") === "pending");
   const fresh = restart();
@@ -547,7 +641,7 @@ test("a late pending write cannot erase a confirmed connection record", async ()
   await b.register();
   await a.signedIn();
   await b.signedIn();
-  expect(second.integration.gated()).toBe(false);
+  expect(second.integration.registered()).toBe(true);
   expect(second.integration.connectCalls).toHaveLength(0);
   gate.release();
   await waitUntil(() => first.storage.get("providerConnected") === "pending");
@@ -658,10 +752,10 @@ test("a rejected connect leaves a pending record and another location can connec
   await b.register();
   await a.signedIn();
   expect(first.storage.get("providerConnected")).toBe("pending");
-  expect(first.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
   await b.signedIn();
   expect(second.integration.connections).toHaveLength(1);
-  expect(second.integration.gated()).toBe(false);
+  expect(second.integration.registered()).toBe(true);
 });
 
 test("a rejected connect cannot erase a later connection record", async () => {
@@ -693,7 +787,7 @@ test("a rejected connect is recoverable after restart", async () => {
   const a = make(first);
   await a.register();
   await a.signedIn();
-  expect(first.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
   expect(first.storage.get("providerConnected")).toBe("pending");
   const fresh = restart();
   const b = make(fresh);
@@ -729,12 +823,12 @@ test("a stalled connect expires and releases a waiting instance", async () => {
   const b = second.signedIn();
   await Promise.all([a, b]);
   expect(fake.integration.connectCalls).toHaveLength(1);
-  expect(fake.integration.gated()).toBe(false);
-  expect(other.integration.gated()).toBe(false);
+  expect(fake.integration.registered()).toBe(true);
+  expect(other.integration.registered()).toBe(true);
   gate.release();
   await lateFinished;
-  await waitUntil(() => fake.storage.has("providerConnected"));
-  expect(fake.integration.connectCalls).toHaveLength(1);
+  await waitUntil(() => fake.storage.get("providerConnected") === true);
+  expect(fake.integration.connectCalls.length + other.integration.connectCalls.length).toBe(1);
   expect(fake.storage.has("providerConnected")).toBe(true);
   expect(fake.integration.statusCalls).toHaveLength(0);
 });
@@ -754,10 +848,10 @@ test("a waiter connects after the previous connection attempt rejects", async ()
   gate.release();
   await Promise.all([a, b]);
   expect(fake.integration.connections).toHaveLength(1);
-  expect(fake.integration.gated()).toBe(false);
+  expect(fake.integration.registered()).toBe(true);
 });
 
-test("a timed-out read withdraws only its location and another location connects", async () => {
+test("a timed-out read keeps its integration and another location connects", async () => {
   const { first, second, make } = locations();
   const gate = barrier();
   first.integration.holdActive(gate.until, gate.enter);
@@ -767,12 +861,13 @@ test("a timed-out read withdraws only its location and another location connects
   await b.register();
   const pending = a.signedIn();
   await gate.entered;
+  await new Promise((resolve) => { setTimeout(resolve, 30); });
+  gate.release();
   await pending;
-  expect(first.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
   await b.signedIn();
   expect(second.integration.connections).toHaveLength(1);
-  expect(second.integration.gated()).toBe(false);
-  gate.release();
+  expect(second.integration.registered()).toBe(true);
 });
 
 test("recovery in another location clears an in-flight report", async () => {
@@ -795,28 +890,22 @@ test("recovery in another location clears an in-flight report", async () => {
   expect(first.integration.connections[0]?.status).toBeUndefined();
 });
 
-test("a slow withdrawal after a rejected connect does not abandon other locations", async () => {
+test("a rejected connect leaves another location able to connect", async () => {
   const { first, second, make } = locations();
-  const gate = barrier();
   first.integration.failNextConnect();
-  first.integration.holdIntegrationReload(gate.until, gate.enter);
   const a = make(first);
   const b = make(second);
   await a.register();
   await b.register();
-  const failing = a.signedIn();
-  await gate.entered;
-  await new Promise((resolve) => { setTimeout(resolve, 35); });
+  await a.signedIn();
   await b.signedIn();
   expect(second.integration.connections).toHaveLength(1);
   expect(second.integration.connectCalls).toHaveLength(1);
-  gate.release();
-  await failing;
-  expect(first.integration.gated()).toBe(false);
-  expect(second.integration.gated()).toBe(false);
+  expect(first.integration.registered()).toBe(true);
+  expect(second.integration.registered()).toBe(true);
 });
 
-test("a timed-out write withdraws an idle location as well", async () => {
+test("a timed-out write leaves an idle location registered", async () => {
   const { first, second, make } = locations();
   const gate = barrier();
   first.integration.holdConnect(gate.until, gate.enter);
@@ -827,8 +916,8 @@ test("a timed-out write withdraws an idle location as well", async () => {
   const pending = a.signedIn();
   await gate.entered;
   await pending;
-  await waitUntil(() => !second.integration.gated());
-  expect(first.integration.gated()).toBe(false);
+  expect(second.integration.registered()).toBe(true);
+  expect(first.integration.registered()).toBe(true);
   expect(first.integration.connectCalls).toHaveLength(1);
   expect(second.integration.connectCalls).toHaveLength(0);
   gate.release();
