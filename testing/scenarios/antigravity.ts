@@ -1,10 +1,37 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { accessSync, constants, mkdirSync, statSync, symlinkSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
+import { createServer } from 'node:net';
 import { createGitFixture } from '../scripts/fixtures.js';
 import type { HostScenario } from './types.js';
 
 type LogRecord = { method: string; params: { pid?: number; argv?: unknown; prompt?: unknown } };
+type HandoffRequest = { method: string; path: string; body: unknown };
+const handoffServers = new Map<string, { server: ReturnType<typeof Bun.serve>; requests: HandoffRequest[] }>();
+
+function assertHandoffRequest(body: unknown): void {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Handoff request body is not an object');
+  const messages = (body as { messages?: Array<{ role?: string; content?: unknown }> }).messages;
+  if (!Array.isArray(messages)) throw new Error('Handoff request has no messages');
+  let found = false;
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content as Array<{ type?: string; text?: string }>) {
+      if (block.type === 'server_tool_use' || block.type === 'tool_use' || block.type === 'tool_result' || block.type?.endsWith('_tool_result')) {
+        throw new Error(`Handoff request contains ${block.type}`);
+      }
+      if (message.role === 'assistant' && block.type === 'text' && block.text?.includes('Antigravity tool antigravity_read')) found = true;
+    }
+  }
+  if (!found) throw new Error('Handoff request lacks the Antigravity Read tool text');
+}
+
+function hasUserText(body: unknown, text: string): boolean {
+  const messages = (body as { messages?: Array<{ role?: string; content?: unknown }> } | null)?.messages;
+  return Array.isArray(messages) && messages.some((message) => message.role === 'user' && Array.isArray(message.content)
+    && (message.content as Array<{ type?: string; text?: string }>).some((block) => block.type === 'text' && block.text?.includes(text) === true));
+}
+
 const logPath = (root: string): string => join(root, 'fake-agent.log');
 async function records(root: string): Promise<LogRecord[]> {
   const text = await readFile(logPath(root), 'utf8');
@@ -86,10 +113,42 @@ export const antigravityScenario: HostScenario = {
     const fixture = await createGitFixture(root);
     await mkdir(join(dirname(fixture), 'outside'), { recursive: true });
     await writeFile(join(dirname(fixture), 'outside', 'info.txt'), 'outside fixture\n');
-    await writeFile(join(fixture, 'opencode.json'), JSON.stringify({ permissions: [
-      { action: 'shell', resource: '*', effect: 'ask' },
-      { action: 'external_directory', resource: '*', effect: 'ask' },
-    ] }));
+    const requests: HandoffRequest[] = [];
+    const server = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        const body: unknown = await request.json().catch(() => null);
+        requests.push({ method: request.method, path, body });
+        if (request.method !== 'POST' || path !== '/v1/messages') return new Response('Not found', { status: 404 });
+        const reply = '## Objective\n- Handoff reply';
+        const message = { id: 'msg_handoff', type: 'message', role: 'assistant', model: 'claude-handoff', content: [{ type: 'text', text: reply }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 10, output_tokens: 5 } };
+        if ((body as { stream?: boolean } | null)?.stream === false) return Response.json(message);
+        const events = [
+          ['message_start', { type: 'message_start', message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } }],
+          ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
+          ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: reply } }],
+          ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+          ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 5 } }],
+          ['message_stop', { type: 'message_stop' }],
+        ];
+        return new Response(events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    handoffServers.set(dirname(root), { server, requests });
+    try {
+      await writeFile(join(fixture, 'opencode.json'), JSON.stringify({
+        permissions: [
+          { action: 'shell', resource: '*', effect: 'ask' },
+          { action: 'external_directory', resource: '*', effect: 'ask' },
+        ],
+        providers: { handoff: { package: '@opencode/ai/providers/anthropic-compatible', settings: { baseURL: `http://127.0.0.1:${server.port}/v1`, apiKey: 'handoff-test' }, models: { 'claude-handoff': { name: 'Claude Handoff', limit: { context: 200000, output: 8192 } } } } },
+      }));
+    } catch (error) {
+      await server.stop(true);
+      handoffServers.delete(dirname(root));
+      throw error;
+    }
     return fixture;
   },
   assertInstalled(guest) {
@@ -208,6 +267,59 @@ export const antigravityScenario: HostScenario = {
       if (!response.ok()) throw new Error(`Permission reply returned ${response.status()}`);
       await page.getByText('echo: Leave the build folder alone.', { exact: false }).waitFor({ timeout: 60_000 });
     });
+    const handoff = handoffServers.get(root);
+    const messageRequests = () => (handoff?.requests ?? []).filter((entry) => entry.method === 'POST' && entry.path === '/v1/messages');
+    const saveHandoff = async () => writeFile(join(evidenceRoot, 'antigravity-handoff-requests.json'), JSON.stringify(handoff?.requests ?? [], null, 2));
+    await check('switch to another provider', async () => {
+      if (!handoff) throw new Error('Handoff server is unavailable');
+      try {
+        await page.locator('main').getByRole('button', { name: /Big Pickle|Antigravity|Gemini|Claude|Orchestrator/ }).last().click({ timeout: 60_000 });
+        await page.getByRole('combobox', { name: 'Search models' }).fill('Handoff');
+        await page.getByRole('option', { name: /^Claude Handoff/ }).click({ timeout: 60_000 });
+        await send('[handoff] what did you run?');
+        try {
+          await page.getByText('Handoff reply', { exact: false }).first().waitFor({ timeout: 60_000 });
+        } catch (error) {
+          throw new Error(`${String(error)}\n${await page.locator('main').innerText()}`);
+        }
+        const requests = messageRequests();
+        if (!requests.some((entry) => hasUserText(entry.body, '[handoff] what did you run?'))) throw new Error('The handoff prompt did not reach the provider');
+        requests.forEach((entry) => assertHandoffRequest(entry.body));
+      } finally {
+        await saveHandoff();
+      }
+    });
+    await check('handoff compaction', async () => {
+      if (!handoff || !sessionId) throw new Error('Handoff server or session is unavailable');
+      const count = messageRequests().length;
+      const compactions = async () => {
+        const response = await page.request.get(new URL(`/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&directory=${encodeURIComponent(fixture)}`, page.url()).toString());
+        if (!response.ok()) throw new Error(`Compaction messages returned ${response.status()}`);
+        const payload: unknown = await response.json();
+        const data = Array.isArray(payload) ? payload : (payload as { data?: unknown }).data;
+        if (!Array.isArray(data)) throw new Error(`Unexpected compaction messages: ${JSON.stringify(payload)}`);
+        return data as Array<{ id: string; type: string; status: string; error?: unknown }>;
+      };
+      try {
+        const previousIds = new Set((await compactions()).map((entry) => entry.id));
+        const response = await page.request.post(new URL(`/api/session/${encodeURIComponent(sessionId)}/compact?directory=${encodeURIComponent(fixture)}`, page.url()).toString(), { data: {} });
+        if (!response.ok()) throw new Error(`Compaction returned ${response.status()}: ${await response.text()}`);
+        const deadline = Date.now() + 60_000;
+        let completed = false;
+        while (Date.now() < deadline) {
+          const current = (await compactions()).find((entry) => entry.type === 'compaction' && !previousIds.has(entry.id));
+          if (current?.status === 'failed') throw new Error(`Compaction failed: ${JSON.stringify(current.error)}`);
+          if (current?.status === 'completed') { completed = true; break; }
+          await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
+        }
+        if (!completed) throw new Error(`Compaction did not complete\n${await page.locator('main').innerText()}`);
+        const added = messageRequests().slice(count);
+        if (added.length !== 1) throw new Error(`Expected one compaction request, recorded ${added.length}`);
+        added.forEach((entry) => assertHandoffRequest(entry.body));
+      } finally {
+        await saveHandoff();
+      }
+    });
     await check('provider card', async () => {
       if (!modelSelected) throw new Error('Antigravity model was not selected');
       await page.getByRole('button', { name: 'Settings', exact: true }).click({ timeout: 30_000 });
@@ -280,15 +392,30 @@ export const antigravityScenario: HostScenario = {
     return failures;
   },
   async afterCleanup({ root }) {
+    const handoff = handoffServers.get(root);
+    const port = handoff?.server.port;
+    await handoff?.server.stop(true);
+    handoffServers.delete(root);
+    const failures: string[] = [];
+    if (port) {
+      await new Promise<void>((resolvePromise) => {
+        const probe = createServer();
+        probe.once('error', (error) => {
+          failures.push(`handoff port ${port} remains occupied: ${error.message}`);
+          resolvePromise();
+        });
+        probe.listen(port, '127.0.0.1', () => probe.close(() => resolvePromise()));
+      });
+    }
     let entries: LogRecord[];
-    try { entries = await records(root); } catch { return []; }
+    try { entries = await records(root); } catch { return failures; }
     // Only pids this run's own log recorded; pid 0 or negative would signal a process group.
     const pids = entries
       .filter((entry) => entry.method === 'startup' && Number.isInteger(entry.params.pid) && entry.params.pid! > 0)
       .map((entry) => entry.params.pid!);
     const surviving = pids.filter(isAlive);
-    if (!surviving.length) return [];
-    const failures = [`fake agent processes remain: ${surviving.join(', ')}`];
+    if (!surviving.length) return failures;
+    failures.push(`fake agent processes remain: ${surviving.join(', ')}`);
     surviving.forEach((pid) => signal(pid, 'SIGTERM'));
     const stubborn = await waitForExit(surviving, 2_000);
     stubborn.forEach((pid) => signal(pid, 'SIGKILL'));
