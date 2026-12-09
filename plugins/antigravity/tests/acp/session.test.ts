@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
-import type { AgentConnection, AgentSession, AgentUpdate, ConversationState, PermissionCheck, PermissionOutcome, TurnRequest, TurnResult } from "../../src/plugin/types.js";
+import type { AgentConnection, AgentSession, AgentUpdate, ConversationState, PermissionOutcome, SessionLayerOptions, TurnRequest, TurnResult } from "../../src/plugin/types.js";
 import { AgentFailure } from "../../src/plugin/types.js";
 import { createSessionLayer } from "../../src/plugin/acp/session.js";
 
@@ -50,9 +50,9 @@ class FakeConnection implements AgentConnection {
 function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number } = { cancelDeadlineMs: 20 }) {
   const connections: FakeConnection[] = [];
   const stored = new Map<string, string>();
-  const checks: PermissionCheck[] = [];
+  const checks: Parameters<SessionLayerOptions["askPermission"]>[0][] = [];
   const reported: (readonly { slug: string; name: string }[])[] = [];
-  let ask: (check: PermissionCheck, signal: AbortSignal) => Promise<PermissionOutcome> = async () => "allowed";
+  let ask: (check: Parameters<SessionLayerOptions["askPermission"]>[0], signal: AbortSignal) => Promise<PermissionOutcome> = async () => "allowed";
   const handlers: Array<(request: RequestPermissionRequest, signal: AbortSignal) => Promise<unknown>> = [];
   const layer = createSessionLayer({
     directory: "/repo",
@@ -148,7 +148,7 @@ test("routes permissions only to the active turn", async () => {
   expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
   setAsk(async () => "denied");
   expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
-  expect(checks[0]).toMatchObject({ sessionID: "a", agent: "build", action: "edit" });
+  expect(checks[0]).toEqual({ sessionID: "a", agent: "build", request: permission("acp-1") });
   connections[0]!.prompts[0]!.response.resolve(result); await turn;
   expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
 });

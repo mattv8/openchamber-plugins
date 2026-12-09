@@ -1,0 +1,96 @@
+import { expect, test } from "bun:test";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
+import { planPermission, type PlanContext } from "../../src/plugin/acp/permission.js";
+
+test("an outside read asks for its directory before reading", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-permission-"));
+  try {
+    const directory = path.join(root, "project");
+    const outside = path.join(root, "outside");
+    await mkdir(directory);
+    await mkdir(outside);
+    const file = path.join(outside, "file");
+    const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind: "read", title: "Read", rawInput: { Path: file } }, options: [] };
+    const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
+    expect(await planPermission(request, "build", context)).toEqual({ kind: "checks", checks: [
+      { action: "external_directory", resources: [path.join(outside, "*")], save: [path.join(outside, "*")], metadata: { filepath: file, parentDir: outside } },
+      { action: "read", resources: [file], save: ["*"], metadata: { title: "Read", kind: "read", rawInput: { Path: file } } },
+    ] });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("plans file kinds, search, fetch and other targets", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-files-"));
+  try {
+    const directory = path.join(root, "project");
+    const outside = path.join(root, "outside");
+    const repo = path.join(outside, "repo");
+    await mkdir(directory);
+    await mkdir(path.join(repo, ".git"), { recursive: true });
+    const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
+    const plan = (kind: "read" | "edit" | "delete" | "move" | "search" | "fetch" | "other", target?: string) =>
+      planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind, title: "Title", ...(target ? { locations: [{ path: target }] } : {}) }, options: [] }, "build", context);
+    const metadata = (kind: string) => ({ title: "Title", kind, rawInput: undefined });
+    const external = (folder: string, file: string, save: string) => ({ action: "external_directory", resources: [path.join(folder, "*")], save: [path.join(save, "*")], metadata: { filepath: file, parentDir: folder } });
+    const file = path.join(outside, "file");
+    for (const kind of ["read", "edit", "delete", "move"] as const) {
+      const action = kind === "read" ? "read" : "edit";
+      expect(await plan(kind, file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action, resources: [file], save: ["*"], metadata: metadata(kind) }] });
+      const repoFile = path.join(repo, "nested", "file");
+      expect(await plan(kind, repoFile)).toEqual({ kind: "checks", checks: [external(path.dirname(repoFile), repoFile, repo), { action, resources: [repoFile], save: ["*"], metadata: metadata(kind) }] });
+    }
+    expect(await plan("read", path.join(directory, "file"))).toEqual({ kind: "checks", checks: [{ action: "read", resources: ["file"], save: ["*"], metadata: metadata("read") }] });
+    expect(await plan("search", file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action: "grep", resources: [file], save: ["*"], metadata: metadata("search") }] });
+    expect(await plan("read")).toEqual({ kind: "checks", checks: [{ action: "external_directory", resources: ["*"], metadata: {} }, { action: "read", resources: ["Title"], save: ["*"], metadata: metadata("read") }] });
+    expect(await plan("fetch")).toEqual({ kind: "checks", checks: [{ action: "webfetch", resources: ["Title"], save: ["Title"], metadata: metadata("fetch") }] });
+    expect(await plan("fetch", file)).toEqual({ kind: "checks", checks: [{ action: "webfetch", resources: [file], save: [file], metadata: metadata("fetch") }] });
+    expect(await plan("other", file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action: "antigravity", resources: [file], save: [file], metadata: metadata("other") }] });
+    expect(await plan("other")).toEqual({ kind: "checks", checks: [{ action: "antigravity", resources: ["Title"], save: ["Title"], metadata: metadata("other") }] });
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("plans shell commands and opaque fallbacks", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "agy-shell-"));
+  try {
+    const directory = path.join(root, "project");
+    const outside = path.join(root, "outside");
+    await mkdir(directory);
+    await mkdir(outside);
+    const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
+    const run = (rawInput: Record<string, unknown>, overrides: PlanContext = context) => planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind: "execute", title: "Run", rawInput }, options: [] }, "build", overrides);
+    const shell = (rawInput: Record<string, unknown>, resources: string[], save: string[]) => ({ action: "shell", resources, save, metadata: { title: "Run", kind: "execute", rawInput } });
+    const external = { action: "external_directory", resources: [path.join(outside, "*")], save: [path.join(outside, "*")], metadata: { filepath: outside, parentDir: outside } };
+    for (const [command, resources, saves] of [
+      ["ls ../outside", ["ls ../outside"], ["ls *"]],
+      [`cat ${outside}/file`, [`cat ${outside}/file`], ["cat *"]],
+      ["echo a && echo b", ["echo a", "echo b"], ["echo *", "echo *"]],
+      ["ls > ../outside/out.txt", ["ls > ../outside/out.txt"], ["ls *"]],
+      ['eval "ls ../outside"', ['eval "ls ../outside"'], ["eval *"]],
+    ] as const) {
+      const raw = { CommandLine: command };
+      expect(await run(raw)).toEqual({ kind: "checks", checks: [shell(raw, [...resources], [...saves])] });
+    }
+    const cd = { CommandLine: "cd ../outside && ls" };
+    expect(await run(cd)).toEqual({ kind: "checks", checks: [external, shell(cd, ["ls"], ["ls *"])] });
+    const cwd = { Cwd: outside, command: ["echo", "hello"] };
+    expect(await run(cwd)).toEqual({ kind: "checks", checks: [external, shell(cwd, ["echo hello"], ["echo *"])] });
+    expect(await run({ CommandLine: "export X=1" })).toEqual({ kind: "checks", checks: [] });
+    for (const [raw, reason, resource] of [[{ CommandLine: "echo '" }, "unterminated-quote", "echo '"], [{}, "missing-command", "Run"]] as const) {
+      expect(await run(raw)).toEqual({ kind: "checks", checks: [
+        { action: "external_directory", resources: ["*"], metadata: {} },
+        { action: "shell", resources: [resource], metadata: { title: "Run", kind: "execute", rawInput: raw, reason } },
+      ] });
+    }
+    const denied = { ...context, rules: async () => [{ action: "shell", resource: "rm *", effect: "deny" as const }] };
+    expect(await run({ CommandLine: "echo '" }, denied)).toEqual({ kind: "refused", reason: "unterminated-quote" });
+    const failed = { ...context, rules: async () => { throw new Error("failed"); } };
+    expect(await run({ CommandLine: "echo '" }, failed)).toEqual({ kind: "refused", reason: "unterminated-quote" });
+    const reset = { ...context, rules: async () => [{ action: "shell", resource: "rm *", effect: "deny" as const }, { action: "*", resource: "*", effect: "allow" as const }] };
+    expect((await run({ CommandLine: "echo '" }, reset)).kind).toBe("checks");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
