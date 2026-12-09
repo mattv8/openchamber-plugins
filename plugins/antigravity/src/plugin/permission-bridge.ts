@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PluginContext } from "./host.js";
 import { planPermission, type PlanContext } from "./acp/permission.js";
-import { TurnDeclined, type PermissionCheck, type SessionLayerOptions } from "./types.js";
+import { TurnDeclined, type PermissionCheck, type PermissionOutcome, type SessionLayerOptions } from "./types.js";
 
 const TOOL_ERROR = "Tool.Error";
 const DECLINED_ERROR = "Permission.DeclinedError";
@@ -59,7 +59,7 @@ async function approvePending(
 }
 
 export function createPermissionBridge(permission: PluginContext["permission"], context: PlanContext, options: BridgeOptions = {}): SessionLayerOptions["askPermission"] {
-  async function assertCheck(check: PermissionCheck, signal: AbortSignal): Promise<"allowed" | "denied"> {
+  async function assertCheck(check: PermissionCheck, signal: AbortSignal): Promise<PermissionOutcome> {
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
     const token = (options.token ?? randomUUID)();
     const key = tokenKey(check.metadata);
@@ -91,7 +91,14 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
       return "allowed";
     } catch (error: unknown) {
       if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
-      if (hasErrorName(error, TOOL_ERROR)) return "denied";
+      if (hasErrorName(error, TOOL_ERROR)) {
+        if (typeof error === "object" && error !== null && "error" in error && hasErrorName(error.error, "Permission.CorrectedError")) {
+          const cause = error.error as { feedback?: unknown };
+          const feedback = cause.feedback ?? ("message" in error ? error.message : undefined);
+          if (typeof feedback === "string") return { feedback };
+        }
+        return "denied";
+      }
       if (hasErrorName(error, DECLINED_ERROR)) throw new TurnDeclined();
       throw error;
     } finally {
@@ -108,7 +115,8 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
     if (plan.kind === "refused") return "denied";
     for (const check of plan.checks) {
-      if (await assertCheck({ ...check, sessionID, agent }, signal) === "denied") return "denied";
+      const outcome = await assertCheck({ ...check, sessionID, agent }, signal);
+      if (outcome !== "allowed") return outcome;
     }
     return "allowed";
   };

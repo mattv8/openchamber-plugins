@@ -13,6 +13,7 @@ interface ActiveTurn {
   readonly agent: string;
   readonly permissions: Set<() => void>;
   readonly tasks: Set<Promise<unknown>>;
+  readonly feedback: Set<string>;
   readonly sessionID: string;
   state: "preparing" | "prompting" | "ended";
   stopped: { error: unknown } | undefined;
@@ -181,6 +182,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       void task.then(
         (outcome) => {
           if (connecting !== key || conversation.active !== turn || turn.state !== "prompting" || signal.aborted || outcome === undefined) return finish("cancel");
+          if (typeof outcome === "object") turn.feedback.add(outcome.feedback);
           finish(outcome === "allowed" ? "allow" : "reject");
         },
         (error: unknown) => {
@@ -308,9 +310,14 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
     });
+    const finishPrompt = () => {
+      if (turn.state !== "prompting") return;
+      turn.state = "preparing";
+      for (const cancel of turn.permissions) cancel();
+    };
     const settled = prompt.then(
-      (value) => { endTurn(turn); return { kind: "resolved" as const, value }; },
-      (error: unknown) => { endTurn(turn); return { kind: "rejected" as const, error }; },
+      (value) => { finishPrompt(); return { kind: "resolved" as const, value }; },
+      (error: unknown) => { finishPrompt(); return { kind: "rejected" as const, error }; },
     );
     try {
       const outcome = await Promise.race([settled, abandoned]);
@@ -345,7 +352,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     requireValid(request.sessionID, generation);
     if (signal.aborted) throw abortError();
     const controller = new AbortController();
-    const turn: ActiveTurn = { controller, agent: request.agent, sessionID: request.sessionID, stopped: undefined, state: "preparing", permissions: new Set(), tasks: new Set() };
+    const turn: ActiveTurn = { controller, agent: request.agent, sessionID: request.sessionID, stopped: undefined, state: "preparing", permissions: new Set(), tasks: new Set(), feedback: new Set() };
     conversation.active = turn;
     const cancel = () => { stopTurn(turn); };
     signal.addEventListener("abort", cancel, { once: true });
@@ -358,16 +365,35 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
       await observer.beforePrompt();
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
-      turn.state = "prompting";
-      const prompt = conversation.connection.prompt({
-        sessionId: conversation.sessionId,
-        parts: request.prompt,
-        signal: controller.signal,
-        onUpdate: (update) => {
-          if (conversation.active === turn && !controller.signal.aborted) observer.onUpdate(update);
-        },
-      });
-      return await waitForPrompt(prompt, conversation, turn);
+      let parts = request.prompt;
+      let result: TurnResult | undefined;
+      while (true) {
+        turn.state = "prompting";
+        const prompt = conversation.connection.prompt({
+          sessionId: conversation.sessionId,
+          parts,
+          signal: controller.signal,
+          onUpdate: (update) => {
+            if (conversation.active === turn && !controller.signal.aborted) observer.onUpdate(update);
+          },
+        });
+        const current = await waitForPrompt(prompt, conversation, turn);
+        await drainPermissions(turn.tasks);
+        if (turn.stopped) throw turn.stopped.error;
+        if (controller.signal.aborted) throw abortError();
+        const contextWindow = current.contextWindow ?? result?.contextWindow;
+        result = {
+          ...current,
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+          usage: current.usage || result?.usage ? {
+            output: (result?.usage?.output ?? 0) + (current.usage?.output ?? 0),
+            thought: (result?.usage?.thought ?? 0) + (current.usage?.thought ?? 0),
+          } : undefined,
+        };
+        if (current.stopReason === "cancelled" || turn.feedback.size === 0) return result;
+        parts = [{ kind: "text", text: [...turn.feedback].join("\n\n") }];
+        turn.feedback.clear();
+      }
     } finally {
       endTurn(turn);
       signal.removeEventListener("abort", cancel);
