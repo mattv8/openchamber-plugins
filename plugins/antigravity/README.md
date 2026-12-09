@@ -46,8 +46,9 @@ In enterprise mode, the extension installs only from a repository your administr
 Once the CLI has listed its models, **Settings → Providers** shows a Google Antigravity card that reads **Connected**, with one account marked **External credentials**. That account is a reference to the CLI's own sign-in. The plugin stores no key or token and never reads the CLI's credentials.
 
 - If the CLI reports that it is not signed in, the card reads **Sign in again** and tells you to run `agy`. It returns to **Connected** after the CLI next lists its models. A Providers page that is already open shows the change when you reopen it.
-- Removing the account hides Google Antigravity and its models. The plugin does not connect again on its own. To bring it back, open **Settings → Providers → Connect provider**, choose Google Antigravity, and choose **Connect**.
-- Until the CLI has listed its models for the first time, Google Antigravity is not in the Providers grid or the model picker. It is listed under **Connect provider**.
+- If you remove the account, the card stays and reads **Not signed in**, and the models keep working, because the CLI has its own sign-in. The plugin does not connect again on its own. To connect it again, open the card and choose **Connect**.
+- **Disable** in the card's detail view hides Google Antigravity and its models. **Enable** under **Disabled providers** brings them back.
+- Until the CLI has listed its models for the first time, Google Antigravity has no card. Run `agy` in a terminal, sign in, then restart OpenChamber.
 
 ## Choose a model and effort
 
@@ -99,7 +100,7 @@ Set `OPENCODE_ANTIGRAVITY_PATH` on the OpenCode server to the CLI's full path. W
 
 ## Troubleshooting
 
-- **Google Antigravity is missing from the model picker.** If the CLI is not found and no model list was saved earlier, the provider is not offered and nothing is logged: install the CLI and restart OpenChamber. Otherwise run `agy` in a terminal, fix what it reports, then restart OpenChamber. If you removed its account in **Settings → Providers**, choose **Connect provider** there and connect Google Antigravity again.
+- **Google Antigravity is missing from the model picker.** If the CLI is not found and no model list was saved earlier, the provider is not offered and nothing is logged: install the CLI and restart OpenChamber. Otherwise run `agy` in a terminal, fix what it reports, then restart OpenChamber. If you disabled it in **Settings → Providers**, choose **Enable** next to it under **Disabled providers**.
 - **The Google Antigravity card shows no models.** The reason is in the OpenCode log. Run `agy` in a terminal, fix what it reports, then restart OpenChamber.
 - **"Antigravity CLI (agy) not found. Install it and restart OpenChamber. If agy is installed elsewhere, set OPENCODE_ANTIGRAVITY_PATH to its full path."** Install the CLI or set the override to its full path.
 - **"The Antigravity CLI exited before it answered. Run agy in a terminal to see why."** Run `agy` and resolve the error it reports.

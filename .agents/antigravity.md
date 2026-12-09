@@ -40,13 +40,15 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 ## Provider connection
 
 - The plugin registers an OpenCode integration under the provider's id with one `external` method and creates the connection itself (`provider-connection.ts`). That gives the Providers card its status. Without an integration OpenChamber shows no badge, an API key form that cannot work, and no models.
-- An integration hides an `activation: "auto"` provider until a connection exists. Every failure path therefore withdraws the integration: the transform registers nothing and `integration.reload()` runs once, which leaves the provider usable. Keep that path when changing this code.
+- The provider is offered with `activation: "enabled"`, so OpenCode lists it and its models with or without a connection, and the Providers card reads **Not signed in** without one. With `auto`, an integration without a connection hides the provider and its models. The user's Disable still hides an `enabled` provider.
+- No error withdraws the integration: without it the card loses its status and offers an API key form that cannot work. A failed connect stops auto-connect for that plugin instance, and the user can still connect from the card. The transform registers nothing only while the plugin does not own the provider.
 - Evidence of sign-in is a non-empty model list, never the CLI's presence.
 - Connecting is serialized by a mutex on `globalThis`. OpenCode runs one plugin instance per project location in one process, a second `connect.external` creates a second account ("Accounts: 2"), plugin storage cannot elect a single writer, and the plugin API cannot delete a credential.
 - Storage key `providerConnected` is `"pending"` from just before the plugin connects and `true` once a connection is created or observed. No connection with `true` stored means the user removed the account, and the plugin does not connect again, including after a restart. `"pending"` with no connection means an attempt did not finish, and the plugin connects.
 - The stored credential is `{ type: "external", methodID }`, with no secret. The terms boundary above is unchanged.
 - `needs_auth` does not survive an OpenCode restart, and OpenChamber 2.8.2 does not refresh an open Providers view on a status-only change.
-- A `connect.external` call that does not settle within its deadline withdraws the integration in every plugin instance for the life of the process, because a late commit could otherwise become a second account. A slow read withdraws only the instance that made it.
+- A `connect.external` call that does not settle within its deadline stops auto-connect in every plugin instance for the life of the process, because a late commit could otherwise become a second account. A slow read only ends that attempt.
+- OpenChamber shows no card for a provider with no models and no account, so there is no card before the CLI has listed its models once. Do not offer a placeholder model to force one.
 - Each plugin instance clears the `needs_auth` it reported. Evidence of sign-in in one instance asks every live instance to clear its own.
 - A rejected `needs_auth` clear is retried a few times with growing delays, and a newer sign-in failure cancels the retry.
 - One limit is accepted. Writing `true` is retried, but if every write fails, the user removes the account and OpenCode restarts, the plugin connects once more.
