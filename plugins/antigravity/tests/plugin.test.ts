@@ -808,18 +808,18 @@ test("deleting a session closes its agent conversation and forgets it", async ()
 
 test("cleanup disposes every registration once and is safe to call twice", async () => {
   const { fake, cleanup } = await start({ cache: CACHE });
-  expect(fake.registrations).toHaveLength(10);
+  expect(fake.registrations).toHaveLength(14);
   await cleanup?.();
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
   await cleanup?.();
-  expect(fake.disposed).toHaveLength(10);
+  expect(fake.disposed).toHaveLength(14);
 });
 
 test("a registration that fails during setup disposes the earlier ones and rejects setup", async () => {
   const fake = createFakeContext({ directory: dir, rejectRegistration: "session:retry" });
   const plugin = createPlugin(runtimeFor({}, join(dir, "agent.log"), join(dir, "sessions.json"), []));
   await expect(plugin.setup(fake.context)).rejects.toThrow("The session:retry registration failed");
-  expect(fake.registrations).toHaveLength(9);
+  expect(fake.registrations).toHaveLength(13);
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
 });
 
@@ -859,6 +859,19 @@ test.skipIf(process.platform === "win32")("cleanup closes the agent even when a 
 });
 
 const OTHER_MODEL = { id: "other-model", providerID: "other" };
+
+test.each(["context", "compaction", "generate", "title"] as const)("%s rewrites hosted runs for other providers even without ownership", async (kind) => {
+  const { fake } = await start({ cache: CACHE, foreignProvider: true });
+  const messages: Messages = [{ role: "assistant", content: [
+    { type: "tool-call", id: "1", name: "antigravity_read", input: {}, providerExecuted: true },
+    { type: "tool-result", id: "1", name: "antigravity_read", result: { type: "text", value: "done" }, providerExecuted: true },
+  ] }];
+  const input = { ...request(messages), model: OTHER_MODEL, agent: "build", tools: {} };
+  const other = await fake.fireSession(kind, input);
+  expect(other.messages[0]?.content).toEqual([{ type: "text", text: "Antigravity tool antigravity_read result:\ndone" }]);
+  const own = await fake.fireSession(kind, { ...request(messages), agent: "build", tools: {} });
+  expect(own.messages).toBe(messages);
+});
 
 // A request that another provider serves, as the host reports it to unscoped `model.request` hooks.
 async function servedElsewhere(fake: FakeContext, kind: "primary" | "title", sessionID: string = SESSION_ID): Promise<void> {

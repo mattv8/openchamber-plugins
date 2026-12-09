@@ -5,6 +5,7 @@ import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PA
 import { createConversationStore } from "./conversation-store.js";
 import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
 import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
+import { replaceToolRunsWithText } from "./handoff.js";
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
 import { createPermissionBridge } from "./permission-bridge.js";
@@ -41,7 +42,7 @@ interface ProviderState {
   groups: readonly ModelGroup[];
   windows: Map<string, number>;
   offeredWindows: Map<string, number>;
-  /** False while another plugin or a built-in provides `antigravity`; every hook then stays out of the way. */
+  /** False while another plugin or a built-in provides `antigravity`; provider-specific hooks stay out of the way. */
   owned: boolean;
 }
 
@@ -202,6 +203,14 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
     }),
     // Unscoped and unowned: a session can switch to this provider later, and its submissions must already be recorded.
     () => ctx.session.hook("prompt", (input) => inputs.outbox.submitted(input.sessionID, input.messageID)),
+    // Unscoped and unowned: other providers must receive earlier Antigravity tool runs as text.
+    ...(["context", "compaction", "generate", "title"] as const).map((name): RegistrationStep => () => ctx.session.hook(name, (input) => {
+      try {
+        if (input.model.providerID !== PROVIDER_ID) input.messages = replaceToolRunsWithText(input.messages);
+      } catch {
+        // A malformed request must not break another provider.
+      }
+    })),
     () => ctx.session.hook("context", async (input) => {
       if (!state.owned) return;
       input.options[INPUT_OPTION] = inputs.registry.offer(input.sessionID, await submittedFor(ctx, inputs.outbox, input.sessionID, input.messages));
