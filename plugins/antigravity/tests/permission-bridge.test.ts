@@ -199,16 +199,27 @@ test("passes the OpenCode session ID to the policy reader for opaque commands", 
 
 test("unknown searches and fetches warn and deny without assertions", async () => {
   for (const [kind, action] of [["search", "grep"], ["fetch", "webfetch"]] as const) {
-    const warnings: string[] = [];
-    let assertions = 0;
-    const ask = createPermissionBridge(fake({ async assert() { assertions++; } }), {
-      ...context, rules: async () => [{ action, resource: "secret*", effect: "deny" }],
-    }, { warn: (message) => warnings.push(message) });
-    const unknown = { ...input, request: { ...request, toolCall: { toolCallId: "tool", kind, title: "secret title" } } };
-    expect(await ask(unknown, new AbortController().signal)).toBe("denied");
-    expect(assertions).toBe(0);
-    expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toContain(kind);
-    expect(warnings[0]).not.toContain("secret");
+    for (const policy of ["allow", "ask", "empty"] as const) {
+      const warnings: string[] = [];
+      let assertions = 0;
+      let reads = 0;
+      const ask = createPermissionBridge(fake({ async assert() { assertions++; } }), {
+        ...context, rules: async () => {
+          reads++;
+          return policy === "empty" ? [] : [
+            { action, resource: "*", effect: "allow" as const },
+            ...(policy === "ask" ? [{ action, resource: "secret*", effect: "ask" as const }] : []),
+          ];
+        },
+      }, { warn: (message) => warnings.push(message) });
+      const unknown = { ...input, request: { ...request, toolCall: { toolCallId: "tool", kind, title: "secret title" } } };
+      expect(await ask(unknown, new AbortController().signal)).toBe("denied");
+      expect(assertions).toBe(0);
+      expect(reads).toBe(0);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(kind);
+      expect(warnings[0]).toContain(kind === "search" ? "search term" : "URL");
+      expect(warnings[0]).not.toContain("secret");
+    }
   }
 });
