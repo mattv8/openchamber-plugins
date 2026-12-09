@@ -105,6 +105,12 @@ export const antigravityScenario: HostScenario = {
       await page.getByRole('option', { name: /^Gemini 4 Neon/ }).click({ timeout: 60_000 });
       modelSelected = true;
     });
+    // Cleanup only: never throws, so it cannot replace the failure that triggered it.
+    const closeSettings = async () => {
+      const close = page.getByRole('button', { name: 'Close settings' });
+      if (await close.isVisible().catch(() => false)) await close.click({ timeout: 30_000 }).catch(() => {});
+      await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 30_000 }).catch(() => {});
+    };
     const send = async (text: string) => {
       const box = page.locator('main textarea, main [contenteditable=true]').first();
       await box.click();
@@ -135,14 +141,50 @@ export const antigravityScenario: HostScenario = {
       await page.getByRole('button', { name: 'Providers', exact: true }).click({ timeout: 30_000 });
       const card = page.getByRole('button', { name: /Connected Google Antigravity/ }).first();
       try {
-        await card.waitFor({ timeout: 60_000 });
-        const text = (await card.textContent()) ?? '';
-        if (!text.includes('Connected')) throw new Error(`Google Antigravity card does not read Connected: ${text}`);
-        if (text.includes('Accounts:')) throw new Error(`Google Antigravity card shows a duplicate connection: ${text}`);
-      } finally {
-        await page.screenshot({ path: join(evidenceRoot, 'antigravity-providers.png'), fullPage: true });
+        try {
+          await card.waitFor({ timeout: 60_000 });
+          const text = (await card.textContent()) ?? '';
+          if (!text.includes('Connected')) throw new Error(`Google Antigravity card does not read Connected: ${text}`);
+          if (text.includes('Accounts:')) throw new Error(`Google Antigravity card shows a duplicate connection: ${text}`);
+        } finally {
+          await page.screenshot({ path: join(evidenceRoot, 'antigravity-providers.png'), fullPage: true });
+        }
+        await card.click({ timeout: 30_000 });
+        await page.getByRole('heading', { name: 'Google Antigravity', exact: true }).waitFor({ timeout: 60_000 });
+        await page.getByRole('button', { name: 'Actions for Google Antigravity' }).click({ timeout: 30_000 });
+        await page.getByRole('menuitem', { name: 'Remove', exact: true }).click({ timeout: 30_000 });
+        const confirm = page.getByRole('alertdialog');
+        const confirmed = await confirm.waitFor({ timeout: 5_000 }).then(() => true, () => false);
+        if (confirmed) await confirm.getByRole('button', { name: 'Remove', exact: true }).click({ timeout: 30_000 });
+        await page.getByText('Not connected', { exact: true }).first().waitFor({ timeout: 60_000 });
         await page.getByRole('button', { name: 'Close settings' }).click({ timeout: 30_000 });
         await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 30_000 });
+        await page.getByRole('button', { name: 'Settings', exact: true }).click({ timeout: 30_000 });
+        await page.getByRole('button', { name: 'Providers', exact: true }).click({ timeout: 30_000 });
+        try {
+          const removed = page.getByRole('button', { name: /Not signed in Google Antigravity/ }).first();
+          await removed.waitFor({ timeout: 60_000 });
+          const removedText = (await removed.textContent()) ?? '';
+          if (removedText.includes('Connected') || removedText.includes('Accounts:')) throw new Error(`Google Antigravity card still shows a connection after removal: ${removedText}`);
+        } finally {
+          await page.screenshot({ path: join(evidenceRoot, 'antigravity-providers-removed.png'), fullPage: true });
+        }
+      } finally {
+        await closeSettings();
+      }
+    });
+    await check('model picker after removal', async () => {
+      if (!modelSelected) throw new Error('Antigravity model was not selected');
+      try {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        // After the reload the transcript's model chips match too; the composer's picker is the last match.
+        await page.locator('main').getByRole('button', { name: /Big Pickle|Antigravity|Gemini|Claude|Orchestrator/ }).last().click({ timeout: 60_000 });
+        await page.getByRole('combobox', { name: 'Search models' }).fill('antigravity');
+        const group = page.getByRole('group', { name: 'Google Antigravity' });
+        await group.waitFor({ timeout: 60_000 });
+        await group.getByRole('option').first().waitFor({ timeout: 60_000 });
+      } finally {
+        await page.keyboard.press('Escape').catch(() => {});
       }
     });
     await check('fake agent log', async () => {
