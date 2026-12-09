@@ -40,15 +40,7 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
 
   if (kind === "search" || kind === "fetch") {
     const action = kind === "search" ? "grep" : "webfetch";
-    let denied = true;
-    try { denied = hasDeny(await context.rules(agent, sessionID), action); } catch { /* Fail closed on policy read failure. */ }
-    if (denied) return { kind: "refused", reason: "unknown-target", action };
-  }
-
-  if (kind === "fetch") {
-    const locations = (call.locations ?? []).map((location) => location.path).filter(Boolean);
-    const resources = locations.length ? locations : [call.title || "*"];
-    return { kind: "checks", checks: [{ action: "webfetch", resources, save: resources, metadata }] };
+    return { kind: "refused", reason: "unknown-target", action };
   }
 
   if (kind === "execute") {
@@ -60,8 +52,10 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
       let denied = true;
       try { denied = hasDeny(await context.rules(agent, sessionID), "shell"); } catch { /* Failed policy reads refuse opaque commands. */ }
       if (denied) return { kind: "refused", reason: scan.reason };
+      const locations = await Promise.all((call.locations ?? []).map((location) => resolveTarget({ path: location.path }, context.paths)));
+      const knownOutside = externalDirectoryRequest([working, ...locations])?.resources ?? [];
       return { kind: "checks", checks: [
-        { action: "external_directory", resources: ["*"], metadata: {} },
+        { action: "external_directory", resources: [...knownOutside, "*"], metadata: {} },
         { action: "shell", resources: [command || call.title || "*"], metadata: { ...metadata, reason: scan.reason } },
       ] };
     }
@@ -77,10 +71,10 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
   const targets = [...new Map(resolved.map((target) => [target.absolute, target])).values()];
   const external = externalCheck(targets);
   if (external) checks.push(external);
-  const fileKind = kind === "read" || kind === "edit" || kind === "delete" || kind === "move" || kind === "search";
+  const fileKind = kind === "read" || kind === "edit" || kind === "delete" || kind === "move";
   if (fileKind && !targets.length) checks.push({ action: "external_directory", resources: ["*"], metadata: {} });
-  const action = kind === "read" ? "read" : kind === "search" ? "grep" : kind === "edit" || kind === "delete" || kind === "move" ? "edit" : "antigravity";
-  const resources = kind === "search" ? [] : !fileKind ? paths : targets.map((target) => target.resource);
+  const action = kind === "read" ? "read" : kind === "edit" || kind === "delete" || kind === "move" ? "edit" : "antigravity";
+  const resources = !fileKind ? paths : targets.map((target) => target.resource);
   const actionResources = resources.length ? resources : [call.title || "*"];
   checks.push({ action, resources: actionResources, save: fileKind ? ["*"] : actionResources, metadata });
   return { kind: "checks", checks };
