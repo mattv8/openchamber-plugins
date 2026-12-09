@@ -38,6 +38,19 @@ test("a denied first check prevents the second", async () => {
   expect(count).toBe(1);
 });
 
+test("only a corrected Tool.Error returns typed feedback and stops the plan", async () => {
+  for (const cause of [{ _tag: "Permission.CorrectedError", feedback: "exact\ntext" }, { name: "Permission.CorrectedError" }]) {
+    let count = 0;
+    const ask = createPermissionBridge(fake({ async assert() { count++; throw { _tag: "Tool.Error", message: "fallback", error: cause }; } }), context);
+    expect(await ask(input, new AbortController().signal)).toEqual({ feedback: "feedback" in cause ? "exact\ntext" : "fallback" });
+    expect(count).toBe(1);
+  }
+  for (const cause of [{ _tag: "Permission.BlockedError", reason: "not typed" }, new Error("other")]) {
+    const ask = createPermissionBridge(fake({ async assert() { throw { name: "Tool.Error", message: "not typed", error: cause }; } }), context);
+    expect(await ask(input, new AbortController().signal)).toBe("denied");
+  }
+});
+
 test("a decline on the second check ends the turn", async () => {
   let count = 0;
   const ask = createPermissionBridge(fake({ async assert() { if (++count === 2) throw { name: "Permission.DeclinedError" }; } }), context);

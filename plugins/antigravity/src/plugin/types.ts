@@ -89,7 +89,7 @@ export class TurnDeclined extends Error {
   }
 }
 /** A rejected promise instead of an outcome means the turn must stop, and `run` rejects with that same error. */
-export type PermissionOutcome = "allowed" | "denied";
+export type PermissionOutcome = "allowed" | "denied" | { readonly feedback: string };
 export interface ConversationStore {
   get(sessionID: string): Promise<string | undefined>;
   set(sessionID: string, acpSessionId: string): Promise<void>;

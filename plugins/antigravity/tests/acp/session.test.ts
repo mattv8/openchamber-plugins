@@ -153,6 +153,89 @@ test("routes permissions only to the active turn", async () => {
   expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
 });
 
+test("feedback prompts preserve the turn, deduplicate and aggregate results", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const seen = observer();
+  let before = 0;
+  const turn = layer.run(request("a"), { ...seen, beforePrompt: async () => { before++; } }, signal());
+  await tick();
+  const connection = connections[0]!;
+  setAsk(async () => ({ feedback: "first\nline" }));
+  for (let i = 0; i < 2; i++) expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  setAsk(async () => ({ feedback: "second" }));
+  await permit(permission("acp-1"));
+  connection.prompts[0]!.response.resolve({ stopReason: "end_turn", usage: { output: 2, thought: 3 }, contextTokens: 10, contextWindow: 100 });
+  await tick();
+  expect(connection.prompts[1]!.input.parts).toEqual([{ kind: "text", text: "first\nline\n\nsecond" }]);
+  connection.prompts[1]!.input.onUpdate({ kind: "message", text: "update" });
+  setAsk(async () => ({ feedback: "third" }));
+  expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  connection.prompts[1]!.response.resolve({ stopReason: "end_turn", usage: undefined, contextTokens: 20 });
+  await tick();
+  expect(connection.prompts[2]!.input.parts).toEqual([{ kind: "text", text: "third" }]);
+  connection.prompts[2]!.response.resolve({ stopReason: "max_tokens", usage: { output: 4, thought: 5 }, contextTokens: 30 });
+  expect(await turn).toEqual({ stopReason: "max_tokens", usage: { output: 6, thought: 8 }, contextTokens: 30, contextWindow: 100 });
+  expect(before).toBe(1);
+  expect(seen.updates).toEqual([{ kind: "message", text: "update" }]);
+});
+
+test("failed feedback prompt fails without retry", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  setAsk(async () => ({ feedback: "feedback" }));
+  const turn = layer.run(request("a"), observer(), signal());
+  const failure = new Error("feedback failed");
+  const caught = turn.catch((error: unknown) => error);
+  await tick();
+  await permit(permission("acp-1"));
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await tick();
+  connections[0]!.prompts[1]!.response.reject(failure);
+  expect(await caught).toBe(failure);
+  expect(connections[0]!.prompts).toHaveLength(2);
+});
+
+test("feedback is dropped when the first prompt fails, is cancelled, or is stopped", async () => {
+  for (const mode of ["failure", "cancelled", "abort", "abandoned"] as const) {
+    const { layer, connections, permit, setAsk } = setup({ cancelDeadlineMs: 5 });
+    setAsk(async () => ({ feedback: "feedback" }));
+    const controller = new AbortController();
+    const turn = layer.run(request("a"), observer(), controller.signal);
+    const caught = turn.catch((error: unknown) => error);
+    await tick();
+    await permit(permission("acp-1"));
+    const prompt = connections[0]!.prompts[0]!;
+    if (mode === "failure") prompt.response.reject(new Error("failed"));
+    if (mode === "cancelled") prompt.response.resolve({ ...result, stopReason: "cancelled" });
+    if (mode === "abort" || mode === "abandoned") {
+      controller.abort();
+      if (mode === "abort") prompt.response.resolve(result);
+    }
+    const outcome = await caught;
+    if (mode === "cancelled") expect(outcome).toMatchObject({ stopReason: "cancelled" });
+    else expect(outcome).toBeInstanceOf(Error);
+    expect(connections[0]!.prompts).toHaveLength(1);
+    if (mode === "abandoned") prompt.response.resolve(result);
+  }
+});
+
+test("stopping a feedback prompt drops newly queued feedback", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  setAsk(async () => ({ feedback: "feedback" }));
+  const controller = new AbortController();
+  const turn = layer.run(request("a"), observer(), controller.signal);
+  const caught = turn.catch((error: unknown) => error);
+  await tick();
+  await permit(permission("acp-1"));
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await tick();
+  await permit(permission("acp-1"));
+  controller.abort();
+  expect(connections[0]!.prompts[1]!.input.signal.aborted).toBe(true);
+  connections[0]!.prompts[1]!.response.resolve(result);
+  expect(await caught).toMatchObject({ name: "AbortError" });
+  expect(connections[0]!.prompts).toHaveLength(2);
+});
+
 test("permission rejection cancels the prompt and preserves the original error", async () => {
   const { layer, connections, permit, setAsk } = setup();
   const error = new Error("permission");
