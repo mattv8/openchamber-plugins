@@ -84,6 +84,16 @@ describe("file access", () => {
     expect(target.externalDirectory).toBeUndefined();
   });
 
+  test("does not canonicalize through dangling or looping symlinks", async () => {
+    const alias = `${root}/alias-broken`;
+    await symlink(project, alias);
+    await symlink(`${outside}/missing`, `${project}/dangling`);
+    await symlink("loop", `${project}/loop`);
+    const context = { directory: alias, projectDirectory: alias, home: root };
+    expect((await resolveTarget({ path: `${project}/dangling/file` }, context)).externalDirectory).toBeDefined();
+    expect((await resolveTarget({ path: `${project}/loop/file` }, context)).externalDirectory).toBeDefined();
+  });
+
   test("formats Windows paths and reserved local prefixes", async () => {
     const context = { directory: "C:\\project", projectDirectory: "C:\\project", home: "C:\\home", rules: path.win32 };
     expect((await resolveTarget({ path: "sub\\file" }, context)).resource).toBe("sub/file");

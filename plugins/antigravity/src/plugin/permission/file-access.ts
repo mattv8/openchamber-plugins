@@ -1,4 +1,4 @@
-import { access, realpath, stat } from "node:fs/promises";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 export interface PathContext {
@@ -47,6 +47,12 @@ async function canonical(target: string, rules: Rules): Promise<string | undefin
       return rules.resolve(resolved, rules.relative(current, target));
     } catch (error) {
       if (!missing(error)) return undefined;
+      try {
+        await lstat(current);
+        return undefined;
+      } catch (statError) {
+        if (!missing(statError)) return undefined;
+      }
       const parent = rules.dirname(current);
       if (parent === current) return undefined;
       current = parent;
@@ -110,7 +116,7 @@ export async function resolveTarget(
     try {
       kind = (await stat(absolute)).isDirectory() ? "directory" : "file";
     } catch (error) {
-      if (!missing(error)) throw error;
+      if (!missing(error) && !(typeof error === "object" && error !== null && "code" in error && error.code === "ELOOP")) throw error;
     }
   }
   const directory = kind === "directory" ? absolute : rules.dirname(absolute);

@@ -330,8 +330,11 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
     askPermission: createPermissionBridge(ctx.permission, {
       paths: { directory: ctx.location.directory, projectDirectory: ctx.location.project.directory, home: runtime.homedir },
       shell: runtime.env.SHELL || (runtime.platform === "win32" ? "powershell.exe" : "/bin/sh"),
-      rules: async (agentID) => (await ctx.agent.get({ agentID, location: { directory: ctx.location.directory } })).data.permissions,
-    }),
+      rules: async (agentID, sessionID) => [
+        ...((await ctx.agent.get({ agentID, location: { directory: ctx.location.directory } })).data.permissions ?? []),
+        ...((await ctx.session.get({ sessionID })).permissions ?? []),
+      ],
+    }, { warn: runtime.warn }),
     store: createConversationStore(ctx.storage),
     onModels: createModelSink(ctx, state, runtime.warn, connection),
   });
