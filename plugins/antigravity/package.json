@@ -34,6 +34,7 @@
     "@agentclientprotocol/sdk": "1.6.0",
     "@ai-sdk/provider": "3.0.8",
     "@openchamber/sdk": "2.8.2",
+    "@opencode/core": "2.4.5",
     "zod": "^4.3.6"
   }
 }
