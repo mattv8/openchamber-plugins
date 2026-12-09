@@ -14112,6 +14112,106 @@ function createContextTracker() {
   };
 }
 
+// plugins/antigravity/src/plugin/handoff.ts
+function json(value) {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    try {
+      return String(value);
+    } catch {
+      return "[unserializable]";
+    }
+  }
+}
+function record3(value) {
+  return typeof value === "object" && value !== null ? value : {};
+}
+function contentText(value) {
+  if (!Array.isArray(value))
+    return json(value);
+  return value.map((item) => {
+    const entry = record3(item);
+    return entry.type === "text" && typeof entry.text === "string" ? entry.text : json(item);
+  }).join(`
+`);
+}
+function resultText(result) {
+  const data = record3(result);
+  if (data.type === "content")
+    return contentText(data.value);
+  if (data.type === "error") {
+    const value = record3(data.value);
+    const message = record3(value.error).message;
+    const content = Array.isArray(value.content) && value.content.length ? contentText(value.content) : "";
+    return [typeof message === "string" ? message : json(data.value), content].filter(Boolean).join(`
+`);
+  }
+  return typeof data.value === "string" ? data.value : json(data.value);
+}
+function isTool(part) {
+  return part != null && part.providerExecuted === true && typeof part.name === "string" && part.name.startsWith("antigravity_") && (part.type === "tool-call" || part.type === "tool-result");
+}
+function textPart(result, call) {
+  const input = call?.input;
+  const serialized = input === undefined ? "{}" : json(input);
+  const suffix = serialized === "{}" ? "" : ` (${serialized})`;
+  const status = record3(result.result).type === "error" ? "failed" : "result";
+  const cache = call?.cache ?? result.cache;
+  return { type: "text", text: `Antigravity tool ${result.name}${suffix} ${status}:
+${resultText(result.result)}`, ...cache === undefined ? {} : { cache } };
+}
+function replaceToolRunsWithText(messages) {
+  let changed = false;
+  const rewritten = [];
+  for (const message of messages) {
+    if (message?.role !== "assistant" || !Array.isArray(message.content) || !message.content.some(isTool)) {
+      rewritten.push(message);
+      continue;
+    }
+    changed = true;
+    const results = new Map;
+    message.content.forEach((part, index) => {
+      if (isTool(part) && part.type === "tool-result" && part.id !== undefined) {
+        const queue = results.get(part.id) ?? { indices: [], next: 0 };
+        queue.indices.push(index);
+        results.set(part.id, queue);
+      }
+    });
+    const pairs = new Map;
+    const consumed = new Set;
+    message.content.forEach((part, index) => {
+      if (!isTool(part) || part.type !== "tool-call" || part.id === undefined)
+        return;
+      const queue = results.get(part.id);
+      const resultIndex = queue?.indices[queue.next];
+      if (queue && resultIndex !== undefined) {
+        queue.next += 1;
+        pairs.set(index, resultIndex);
+        consumed.add(resultIndex);
+      }
+    });
+    const content = [];
+    message.content.forEach((part, index) => {
+      if (!isTool(part)) {
+        content.push(part);
+        return;
+      }
+      if (part.type === "tool-call") {
+        const resultIndex = pairs.get(index);
+        const result = resultIndex === undefined ? undefined : message.content[resultIndex];
+        if (result)
+          content.push(textPart(result, part));
+      } else if (!consumed.has(index)) {
+        content.push(textPart(part));
+      }
+    });
+    if (content.length)
+      rewritten.push({ ...message, content });
+  }
+  return changed ? rewritten : messages;
+}
+
 // plugins/antigravity/src/plugin/language-model.ts
 import { isAbsolute, relative, sep } from "node:path";
 
@@ -15713,6 +15813,12 @@ function registerHooks(ctx, state, layer, inputs, saveWindow, connection) {
       await inputs.outbox.clear(input.sessionID);
     }),
     () => ctx.session.hook("prompt", (input) => inputs.outbox.submitted(input.sessionID, input.messageID)),
+    ...["context", "compaction", "generate", "title"].map((name) => () => ctx.session.hook(name, (input) => {
+      try {
+        if (input.model.providerID !== PROVIDER_ID)
+          input.messages = replaceToolRunsWithText(input.messages);
+      } catch {}
+    })),
     () => ctx.session.hook("context", async (input) => {
       if (!state.owned)
         return;
