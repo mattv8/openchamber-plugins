@@ -151,7 +151,7 @@ export const antigravityScenario: HostScenario = {
       const payload: unknown = await response.json();
       const data = Array.isArray(payload) ? payload : (payload as { data?: unknown }).data;
       if (!Array.isArray(data)) throw new Error(`Unexpected permission list: ${JSON.stringify(payload)}`);
-      return data as Array<{ id: string; action: string; resources: string[]; save: string[] }>;
+      return data as Array<{ id: string; action: string; resources: string[]; save?: string[]; metadata?: Record<string, unknown> }>;
     };
     const request = async (permission: string, patterns: string[]) => {
       const requests = await pending();
@@ -164,7 +164,7 @@ export const antigravityScenario: HostScenario = {
     const external = async (screenshot: string) => {
       await page.getByText('Access files outside the project', { exact: false }).last().waitFor({ timeout: 60_000 });
       const item = await request('external_directory', [`${join(dirname(fixture), 'outside')}/*`]);
-      if (item.save.length !== 1 || !item.save[0]?.endsWith('/*')) throw new Error(`Unexpected save patterns: ${JSON.stringify(item.save)}`);
+      if (item.save?.length !== 1 || !item.save[0]?.endsWith('/*')) throw new Error(`Unexpected save patterns: ${JSON.stringify(item.save)}`);
       await page.screenshot({ path: join(evidenceRoot, screenshot), fullPage: true });
       await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
     };
@@ -182,6 +182,20 @@ export const antigravityScenario: HostScenario = {
       await page.screenshot({ path: join(evidenceRoot, 'antigravity-outside-shell.png'), fullPage: true });
       await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
       await page.getByText('permission: allow_once', { exact: false }).nth(2).waitFor({ timeout: 60_000 });
+    });
+    await check('unreadable command', async () => {
+      await send("[agy-run:echo 'unterminated] check quoting");
+      await page.getByText('Access files outside the project', { exact: false }).last().waitFor({ timeout: 60_000 });
+      const externalRequest = await request('external_directory', ['*']);
+      if (externalRequest.save?.length) throw new Error(`Unexpected save patterns: ${JSON.stringify(externalRequest.save)}`);
+      await page.screenshot({ path: join(evidenceRoot, 'antigravity-unreadable-external.png'), fullPage: true });
+      await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
+      await page.getByText('Permission required', { exact: false }).last().waitFor({ timeout: 60_000 });
+      const shellRequest = await request('shell', ["echo 'unterminated"]);
+      if (shellRequest.save?.length || !shellRequest.metadata?.reason) throw new Error(`Unexpected shell request: ${JSON.stringify(shellRequest)}`);
+      await page.screenshot({ path: join(evidenceRoot, 'antigravity-unreadable-shell.png'), fullPage: true });
+      await page.getByRole('button', { name: /^Allow once/ }).last().click({ timeout: 30_000 });
+      await page.getByText('permission: allow_once', { exact: false }).nth(3).waitFor({ timeout: 60_000 });
     });
     await check('deny feedback', async () => {
       await send('[agy-run:rm -rf build] clean up');
@@ -252,7 +266,7 @@ export const antigravityScenario: HostScenario = {
       const startups = entries.filter((entry) => entry.method === 'startup');
       if (!startups.length || startups.some((entry) => JSON.stringify(entry.params.argv) !== '["acp"]')) throw new Error('startup argv did not equal ["acp"]');
       const prompts = entries.filter((entry) => entry.method === 'session/prompt').map((entry) => entry.params.prompt);
-      const expected = ['[tool] read it', '[permission:execute] run it', '[agy-read:../outside/info.txt] read outside', '[agy-run:cd ../outside && ls] list outside', '[agy-run:rm -rf build] clean up', 'Leave the build folder alone.'];
+      const expected = ['[tool] read it', '[permission:execute] run it', '[agy-read:../outside/info.txt] read outside', '[agy-run:cd ../outside && ls] list outside', "[agy-run:echo 'unterminated] check quoting", '[agy-run:rm -rf build] clean up', 'Leave the build folder alone.'];
       const matches = prompts.length === expected.length && prompts.every((prompt, index) => {
         if (!Array.isArray(prompt) || prompt.length !== 1) return false;
         const part: unknown = prompt[0];
