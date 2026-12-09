@@ -49,6 +49,14 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - Paths inside the project are shown relative to it.
 - The "Ran N commands" header above the rows belongs to OpenChamber. An extension cannot change it.
 
+## Switching to another provider
+
+- OpenCode replays each `antigravity_*` call and its result to the next provider as a tool that provider ran itself (`to-llm-message.ts`). Anthropic Messages rejects a server tool it does not know, Gemini and OpenAI Chat reject a tool result in an assistant message, and OpenAI Responses turns it into a user message.
+- So unscoped `context`, `compaction`, `generate` and `title` hooks replace each call and its result with one text part, `Antigravity tool <name> (<input>) result:` or `failed:`, in every request to another provider (`handoff.ts`). Requests to `antigravity` keep the parts.
+- A call without a result is dropped, and so is an assistant message left empty.
+- The hooks run on every request of every provider, so they never throw and return the same list when there is nothing to rewrite.
+- opencode#68406 does the same in core for its ACP backend. Once OpenCode lowers another provider's hosted tools itself, these hooks can go.
+
 ## Provider connection
 
 - The plugin registers an OpenCode integration under the provider's id with one `external` method and creates the connection itself (`provider-connection.ts`). That gives the Providers card its status. Without an integration OpenChamber shows no badge, an API key form that cannot work, and no models.
