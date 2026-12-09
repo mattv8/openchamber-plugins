@@ -12,19 +12,18 @@ const DEFAULT_DEADLINE_MS = 10_000;
 const DEFAULT_CLEAR_RETRY_DELAYS_MS = [1000, 5000, 30000];
 
 interface Instance {
-  withdraw(): void;
-  recovered(): void;
+  recovered(seenAt: number): void;
 }
 interface SharedState {
   lock: Promise<void>;
   reservation: Promise<void> | undefined;
   connectionSeen: boolean;
   abandoned: boolean;
+  reportCounter: number;
   instances: Set<Instance>;
 }
 function isInstance(value: unknown): value is Instance {
   return typeof value === "object" && value !== null
-    && "withdraw" in value && typeof value.withdraw === "function"
     && "recovered" in value && typeof value.recovered === "function";
 }
 function isSharedState(value: unknown): value is SharedState {
@@ -33,13 +32,14 @@ function isSharedState(value: unknown): value is SharedState {
     && "reservation" in value && (value.reservation === undefined || value.reservation instanceof Promise)
     && "connectionSeen" in value && typeof value.connectionSeen === "boolean"
     && "abandoned" in value && typeof value.abandoned === "boolean"
+    && "reportCounter" in value && typeof value.reportCounter === "number" && Number.isSafeInteger(value.reportCounter) && value.reportCounter >= 0
     && "instances" in value && value.instances instanceof Set
     && Array.from(value.instances).every(isInstance);
 }
 function sharedState(): SharedState {
   const current: unknown = Reflect.get(globalThis, STATE_KEY);
   if (isSharedState(current)) return current;
-  const state: SharedState = { lock: Promise.resolve(), reservation: undefined, connectionSeen: false, abandoned: false, instances: new Set() };
+  const state: SharedState = { lock: Promise.resolve(), reservation: undefined, connectionSeen: false, abandoned: false, reportCounter: 0, instances: new Set() };
   Reflect.set(globalThis, STATE_KEY, state);
   return state;
 }
@@ -113,13 +113,16 @@ export interface ProviderConnection {
 export function createProviderConnection(options: ProviderConnectionOptions): ProviderConnection {
   const integration = options.integration;
   const shared = sharedState();
-  let enabled = integration !== undefined
+  const supportsIntegration = integration !== undefined
     && typeof integration.transform === "function" && typeof integration.reload === "function"
     && typeof integration.connect?.external === "function"
     && typeof integration.connection?.active === "function" && typeof integration.connection?.status === "function";
   let closed = false;
-  let registration: Registration | undefined;
-  let failure: Promise<void> | undefined;
+  let autoConnectAllowed = true;
+  let replayOwed = false;
+  let registrationRejected = false;
+  let pendingReplay: Promise<void> | undefined;
+  let latestReport = 0;
   let pendingReload: Promise<void> = Promise.resolve();
   let pendingStatus: Promise<void> = Promise.resolve();
   let reported: { readonly connectionID: string; readonly message: string } | undefined;
@@ -133,21 +136,11 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     warnings.add(message);
     try { options.warn(message); } catch { /* Logging must not change provider behavior. */ }
   };
-  const ready = (): boolean => enabled && !closed && options.isOwned();
+  const ready = (): boolean => supportsIntegration && !closed && options.isOwned();
 
-  const fail = (warn = true): Promise<void> => {
-    if (failure) return failure;
-    if (!enabled || closed || !integration) return Promise.resolve();
-    enabled = false;
-    if (warn) warnOnce(CONNECT_WARNING);
-    failure = (async () => {
-      try {
-        if (!closed) await integration.reload();
-      } catch {
-        if (!closed) await registration?.dispose().catch(() => undefined);
-      }
-    })();
-    return failure;
+  const stopAutoConnect = (): void => {
+    autoConnectAllowed = false;
+    warnOnce(CONNECT_WARNING);
   };
   const saveFlag = async (): Promise<void> => {
     if (closed || flagKnown) return;
@@ -211,8 +204,11 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     }
   });
   const instance: Instance = {
-    withdraw: () => { void fail(); },
-    recovered: () => { cancelClearRetry(); void clearStatus(clearRetry.current()); },
+    recovered: (seenAt) => {
+      if (latestReport > seenAt) return;
+      cancelClearRetry();
+      void clearStatus(clearRetry.current());
+    },
   };
 
   const readConnection = async (valid: () => boolean) => {
@@ -236,24 +232,19 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       if (shared.reservation === write) shared.reservation = undefined;
     }
   };
-  const abandon = (): void => {
-    shared.abandoned = true;
-    for (const item of shared.instances) item.withdraw();
-  };
-  type Outcome = { readonly active?: ConnectionInfo; readonly failed?: true; readonly storageFailed?: true; readonly abandoned?: true };
+  type Outcome = { readonly active?: ConnectionInfo; readonly connectFailed?: true; readonly abandoned?: true };
   const attempt = async (): Promise<Outcome> => {
     if (!integration || !ready()) return {};
-    if (shared.abandoned) return { abandoned: true };
     if (shared.reservation) {
       try {
         const settled = await deadline(shared.reservation, options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-        if (settled.expired) return { failed: true };
-      } catch { return { failed: true }; }
+        if (settled.expired) { warnOnce(STORAGE_WARNING); return {}; }
+      } catch { warnOnce(STORAGE_WARNING); return {}; }
       if (!ready()) return {};
     }
     let valid = true;
     const reads = await deadline(readConnection(() => valid && ready()), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (reads.expired) { valid = false; return { failed: true }; }
+    if (reads.expired) { valid = false; warnOnce(STORAGE_WARNING); return {}; }
     if (!ready()) return {};
     const { record, active } = reads.value;
     if (active) {
@@ -264,89 +255,106 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       if (shared.connectionSeen && record !== true) void saveFlag();
       return {};
     }
+    if (!autoConnectAllowed || shared.abandoned) return {};
     if (record !== "pending") {
       try {
         const reserved = await deadline(reserveFlag(), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-        if (reserved.expired) { warnOnce(STORAGE_WARNING); return { storageFailed: true }; }
+        if (reserved.expired) { warnOnce(STORAGE_WARNING); return {}; }
       } catch {
         warnOnce(STORAGE_WARNING);
-        return { storageFailed: true };
+        return {};
       }
     }
     if (!ready()) return {};
     const rechecked = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (rechecked.expired) return { failed: true };
+    if (rechecked.expired) { warnOnce(STORAGE_WARNING); return {}; }
     if (rechecked.value) {
       shared.connectionSeen = true;
       void saveFlag();
       return { active: rechecked.value };
     }
-    if (!ready() || shared.connectionSeen) return {};
+    if (!ready() || shared.connectionSeen || !autoConnectAllowed || shared.abandoned) return {};
     let written: DeadlineResult<void>;
     try {
       written = await deadline(connect(), options.connectDeadlineMs ?? DEFAULT_DEADLINE_MS);
     } catch {
-      return { failed: true };
+      return { connectFailed: true };
     }
     if (written.expired) { shared.abandoned = true; return { abandoned: true }; }
     if (!ready()) return {};
     const refreshed = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (refreshed.expired) return { failed: true };
+    if (refreshed.expired) { warnOnce(STORAGE_WARNING); return {}; }
     return refreshed.value ? { active: refreshed.value } : {};
   };
 
-  return {
+  const retryReplay = (): Promise<void> => {
+    if (pendingReplay) return pendingReplay;
+    if (!replayOwed || registrationRejected || !ready() || !integration) return Promise.resolve();
+    const retry = pendingReload.then(async () => {
+      if (!replayOwed || registrationRejected || !ready()) return;
+      replayOwed = false;
+      try { await integration.reload(); } catch { replayOwed = true; warnOnce(CONNECT_WARNING); }
+    });
+    pendingReload = retry;
+    pendingReplay = retry.finally(() => { pendingReplay = undefined; });
+    return pendingReplay;
+  };
+
+  const connection: ProviderConnection = {
     register: async () => {
-      if (!enabled || closed || !integration) return undefined;
-      if (shared.abandoned) { await fail(); return undefined; }
+      if (!supportsIntegration || closed || !integration) return undefined;
       shared.instances.add(instance);
-      let finishRegistration = (): void => {};
-      const registrationReady = new Promise<void>((resolve) => { finishRegistration = resolve; });
       try {
-        registration = await integration.transform((editor) => {
+        return await integration.transform((editor) => {
           if (!ready()) return;
           try {
             editor.method.update({ integrationID: PROVIDER_ID, method: { id: METHOD_ID, type: "external", label: "Antigravity CLI sign-in" } });
           } catch {
-            queueMicrotask(() => { void registrationReady.then(() => fail()); });
+            replayOwed = true;
+            stopAutoConnect();
             return;
           }
           try { editor.update(PROVIDER_ID, (item) => { item.name = PROVIDER_NAME; }); } catch { /* Name is optional. */ }
         });
-        return registration;
       } catch {
-        await fail();
+        registrationRejected = true;
+        stopAutoConnect();
         return undefined;
-      } finally { finishRegistration(); }
+      }
     },
     ownershipChanged: () => {
-      if (!enabled || closed || !integration) return Promise.resolve();
+      if (!supportsIntegration || closed || !integration) return Promise.resolve();
       pendingReload = pendingReload.then(async () => {
-        if (closed || !enabled) return;
-        if (shared.abandoned) { await fail(); return; }
-        try { await integration.reload(); } catch { await fail(); }
+        if (closed || registrationRejected) return;
+        replayOwed = false;
+        try { await integration.reload(); } catch { replayOwed = true; warnOnce(CONNECT_WARNING); }
       });
       return pendingReload;
     },
     signedIn: async () => {
       if (!ready() || !integration) return;
+      const seenAt = shared.reportCounter;
       await pendingReload;
       if (!ready()) return;
+      await retryReplay();
+      if (!ready()) return;
       let outcome: Outcome;
-      try { outcome = await withLock(shared, attempt); } catch { outcome = { failed: true }; }
-      if (outcome.abandoned) { abandon(); await fail(); return; }
-      if (outcome.storageFailed) { await fail(false); return; }
-      if (outcome.failed) { await fail(); return; }
-      if (ready() && outcome.active) {
-        for (const item of shared.instances) item.recovered();
+      try { outcome = await withLock(shared, attempt); } catch { warnOnce(STORAGE_WARNING); outcome = {}; }
+      if (outcome.abandoned || outcome.connectFailed) stopAutoConnect();
+      if (ready()) {
+        for (const item of shared.instances) item.recovered(seenAt);
         await pendingStatus;
       }
     },
     signInNeeded: async (message) => {
       if (!ready() || !integration) return;
-      if (shared.abandoned) { await fail(); return; }
+      latestReport = ++shared.reportCounter;
+      await pendingReload;
+      await retryReplay();
+      if (!ready()) return;
       await reportStatus(message);
     },
     close: () => { closed = true; cancelClearRetry(); flagRetry.cancel(); shared.instances.delete(instance); },
   };
+  return connection;
 }

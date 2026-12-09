@@ -76,7 +76,7 @@ export interface FakeContext {
   failWrites(key: string | undefined): void;
   failReads(key: string | undefined): void;
   holdRemoves(key: string, until: Promise<void>): void;
-  holdReads(key: string, until: Promise<void>): void;
+  holdReads(key: string, until: Promise<void>, entered?: () => void): void;
   /** Writes to this key wait for `until` before they land. */
   holdWrites(key: string, until: Promise<void>, entered?: () => void): void;
   readonly writeAttempts: readonly { readonly key: string; readonly value: StorageValue }[];
@@ -105,7 +105,8 @@ export interface FakeIntegration {
   readonly statusCalls: readonly { readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }[];
   readonly statusAttempts: readonly { readonly connection: ConnectionInfo; readonly status: ConnectionStatus | undefined }[];
   readonly name: string | undefined;
-  gated(): boolean;
+  listed(): boolean;
+  registered(): boolean;
   readonly connectCalls: readonly string[];
   readonly reloadsDuringTransform: number;
   readonly reloadCalls: number;
@@ -124,7 +125,7 @@ export interface FakeIntegration {
   removeConnections(): void;
 }
 
-function createIntegrationFake(register: (name: string) => Registration, connections: ConnectionInfo[]): { api: NonNullable<PluginContext["integration"]>; inspection: FakeIntegration } {
+function createIntegrationFake(register: (name: string) => Registration, connections: ConnectionInfo[], offered: () => ProviderAdd | undefined): { api: NonNullable<PluginContext["integration"]>; inspection: FakeIntegration } {
   const callbacks: ((editor: IntegrationEditor) => void)[] = [];
   const methods: { id: string; type: "external"; label: string }[] = [];
   const statusCalls: { connection: ConnectionInfo; status: ConnectionStatus | undefined }[] = [];
@@ -237,7 +238,11 @@ function createIntegrationFake(register: (name: string) => Registration, connect
       get name() { return name; },
       get reloadsDuringTransform() { return reloadsDuringTransform; },
       get reloadCalls() { return reloadCalls; },
-      gated: () => integrations.has(PROVIDER_ID) && connections.length === 0,
+      listed: () => {
+        const activation = offered()?.info.activation;
+        return activation === "enabled" || (activation === "auto" && (!integrations.has(PROVIDER_ID) || connections.length > 0));
+      },
+      registered: () => integrations.has(PROVIDER_ID) && methods.some((method) => method.id === "cli"),
       failConnect(fail) { connectFails = fail; },
       failNextConnect() { nextConnectFails = true; },
       failMethod(fail) { methodFails = fail; },
@@ -307,6 +312,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   let aiSdkCallback: AiSdkCallback | undefined;
   let reloads = 0;
   let lastReloadOffers: ProviderAdd[] = [];
+  let lastOffer: ProviderAdd | undefined;
   let reloadsFail = false;
   let offersFail = false;
   let contextReadsFail = false;
@@ -316,6 +322,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   const writeEntries = new Map<string, () => void>();
   const writeAttempts: { key: string; value: StorageValue }[] = [];
   const heldReads = new Map<string, Promise<void>>();
+  const readEntries = new Map<string, () => void>();
   const heldRemoves = new Map<string, Promise<void>>();
 
   const register = (name: string): Registration => {
@@ -323,7 +330,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     registrations.push(name);
     return { dispose: async () => { options.onDispose?.(name); disposed.push(name); } };
   };
-  const integration = createIntegrationFake(register, options.sharedConnections ?? []);
+  const integration = createIntegrationFake(register, options.sharedConnections ?? [], () => lastOffer);
 
   const permission: PluginContext["permission"] = {
     assert: async () => {},
@@ -347,6 +354,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
         if (options.replayOnReload) {
           lastReloadOffers = [];
           transformCallback?.(createEditor(false, lastReloadOffers));
+          lastOffer = lastReloadOffers.find((offer) => offer.info.id === PROVIDER_ID);
         }
       },
     },
@@ -371,6 +379,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     permission,
     storage: {
       get: async (key) => {
+        readEntries.get(key)?.();
         await heldReads.get(key);
         if (key === options.failGetKey || key === failedReadKey) throw new Error("The storage read failed.");
         return storage.get(key);
@@ -415,6 +424,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
       const added: ProviderAdd[] = [];
       const editor = createEditor(foreignRecord, added);
       transformCallback(offersFail ? { ...editor, add: () => { throw new Error("The offer failed."); } } : editor);
+      lastOffer = added.find((offer) => offer.info.id === PROVIDER_ID);
       return added;
     },
     async fireAiSdk(input) {
@@ -436,7 +446,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
     failWrites(key) { failedWriteKey = key; },
     failReads(key) { failedReadKey = key; },
     holdRemoves(key, until) { heldRemoves.set(key, until); },
-    holdReads(key, until) { heldReads.set(key, until); },
+    holdReads(key, until, entered) { heldReads.set(key, until); if (entered) readEntries.set(key, entered); },
     holdWrites(key, until, entered) {
       heldWrites.set(key, until);
       if (entered) writeEntries.set(key, entered);
