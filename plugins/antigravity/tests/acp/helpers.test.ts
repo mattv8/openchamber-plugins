@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { resolveBinary } from "../../src/plugin/acp/binary.js";
 import { childEnvironment } from "../../src/plugin/acp/child-env.js";
-import { chooseOption, toPermissionCheck } from "../../src/plugin/acp/permission.js";
+import { chooseOption } from "../../src/plugin/acp/permission.js";
 import { classifyFailure } from "../../src/plugin/acp/failure.js";
 import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 
@@ -50,28 +50,22 @@ test("maps permissions and never grants persistent approval", () => {
     toolCall: { toolCallId: "call", kind: "execute", title: "run", rawInput: { command: ["git", "status"] }, locations: [{ path: "/repo" }] },
     options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "no", name: "No", kind: "reject_always" }],
   };
-  expect(toPermissionCheck(request)).toMatchObject({ action: "shell", resources: ["git status", "/repo"] });
   expect(chooseOption(request, "allow")).toEqual({ outcome: { outcome: "cancelled" } });
   expect(chooseOption(request, "reject")).toEqual({ outcome: { outcome: "selected", optionId: "no" } });
   expect(chooseOption(request, "cancel")).toEqual({ outcome: { outcome: "cancelled" } });
 });
 
-test("maps each tool kind and fallback resource", () => {
+test("chooses only one-time approval", () => {
   const options: RequestPermissionRequest["options"] = [
     { optionId: "once", name: "Allow", kind: "allow_once" },
     { optionId: "reject", name: "Reject", kind: "reject_once" },
     { optionId: "reject-always", name: "Reject always", kind: "reject_always" },
   ];
-  for (const [kind, action] of [
-    ["read", "read"], ["search", "grep"], ["edit", "edit"], ["delete", "edit"],
-    ["move", "edit"], ["execute", "shell"], ["fetch", "webfetch"], ["other", "antigravity"],
-  ] as const) {
+  for (const kind of ["read", "search", "edit", "delete", "move", "execute", "fetch", "other"] as const) {
     const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind, title: "title" }, options };
-    expect(toPermissionCheck(request)).toMatchObject({ action, resources: ["title"] });
     expect(chooseOption(request, "allow")).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
     expect(chooseOption(request, "reject")).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
   }
-  expect(toPermissionCheck({ sessionId: "s", toolCall: { toolCallId: "t" }, options }).resources).toEqual(["*"]);
 });
 
 test("classifies errors without exposing arbitrary process errors", () => {

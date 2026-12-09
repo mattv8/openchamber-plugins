@@ -340,8 +340,9 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
 
   const context: PluginContext = {
     location: options.workspaceID === undefined
-      ? { directory: options.directory }
-      : { directory: options.directory, workspaceID: options.workspaceID },
+      ? { directory: options.directory, project: { directory: options.directory } }
+      : { directory: options.directory, project: { directory: options.directory }, workspaceID: options.workspaceID },
+    agent: { get: async () => ({ data: { permissions: [] } }) },
     ...(options.withoutIntegration ? {} : { integration: integration.api }),
     provider: {
       transform: async (callback: TransformCallback) => {

@@ -327,7 +327,11 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
   const layer = createSessionLayer({
     directory: ctx.location.directory,
     connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission }),
-    askPermission: createPermissionBridge(ctx.permission),
+    askPermission: createPermissionBridge(ctx.permission, {
+      paths: { directory: ctx.location.directory, projectDirectory: ctx.location.project.directory, home: runtime.homedir },
+      shell: runtime.env.SHELL || (runtime.platform === "win32" ? "powershell.exe" : "/bin/sh"),
+      rules: async (agentID) => (await ctx.agent.get({ agentID, location: { directory: ctx.location.directory } })).data.permissions,
+    }),
     store: createConversationStore(ctx.storage),
     onModels: createModelSink(ctx, state, runtime.warn, connection),
   });

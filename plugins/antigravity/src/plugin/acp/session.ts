@@ -1,7 +1,7 @@
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import type { AgentConnection, AgentSession, ConversationState, SessionLayer, SessionLayerOptions, TurnObserver, TurnRequest, TurnResult } from "../types.js";
 import { AgentFailure } from "../types.js";
-import { chooseOption, toPermissionCheck } from "./permission.js";
+import { chooseOption } from "./permission.js";
 
 const DEFAULT_CANCEL_DEADLINE_MS = 10_000;
 const PERMISSION_DRAIN_MS = 3_000;
@@ -170,7 +170,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         return options.askPermission({
         sessionID: conversation.sessionID,
         agent: turn.agent,
-        ...toPermissionCheck(request),
+        request,
         }, signal);
       });
       turn.tasks.add(task);

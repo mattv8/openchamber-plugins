@@ -78,6 +78,7 @@ export interface PermissionCheck {
   readonly agent: string | undefined;
   readonly action: string;
   readonly resources: readonly string[];
+  readonly save?: readonly string[];
   readonly metadata: Record<string, unknown>;
 }
 /** The user declined a permission request without feedback: the turn ends quietly instead of failing. */
@@ -125,7 +126,7 @@ export interface SessionLayerOptions {
    * After `signal` aborts, the promise settles only once the host's pending request was cleaned up or given up on.
    * The session layer waits for that (bounded) before the session's next turn, so a cleanup never touches a later turn.
    */
-  readonly askPermission: (check: PermissionCheck, signal: AbortSignal) => Promise<PermissionOutcome>;
+  readonly askPermission: (input: { readonly sessionID: string; readonly agent: string; readonly request: RequestPermissionRequest }, signal: AbortSignal) => Promise<PermissionOutcome>;
   readonly store: ConversationStore;
   readonly onModels: (models: readonly AgentModel[]) => void;
 }

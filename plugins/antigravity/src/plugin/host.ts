@@ -1,4 +1,5 @@
 import type { LanguageModelV3 } from "@ai-sdk/provider";
+import type { PermissionRule } from "./permission/policy.js";
 
 export interface Registration {
   dispose(): Promise<void>;
@@ -84,7 +85,8 @@ export interface IntegrationEditor {
 }
 
 export interface PluginContext {
-  readonly location: { readonly directory: string; readonly workspaceID?: string };
+  readonly location: { readonly directory: string; readonly project: { readonly directory: string }; readonly workspaceID?: string };
+  readonly agent: { get(input: { agentID: string; location: { directory: string } }): Promise<{ data: { permissions: readonly PermissionRule[] } }> };
   readonly provider: {
     transform(callback: (editor: ProviderEditor) => void): Promise<Registration>;
     reload(): Promise<void>;

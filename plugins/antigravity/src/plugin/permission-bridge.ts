@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PluginContext } from "./host.js";
+import { planPermission, type PlanContext } from "./acp/permission.js";
 import { TurnDeclined, type PermissionCheck, type SessionLayerOptions } from "./types.js";
 
 const TOOL_ERROR = "Tool.Error";
@@ -11,6 +12,7 @@ const CLEANUP_DELAY_MS = 200;
 interface BridgeOptions {
   readonly token?: () => string;
   readonly delay?: (milliseconds: number) => Promise<void>;
+  readonly plan?: typeof planPermission;
 }
 
 function hasErrorName(error: unknown, name: string): boolean {
@@ -56,8 +58,8 @@ async function approvePending(
   }
 }
 
-export function createPermissionBridge(permission: PluginContext["permission"], options: BridgeOptions = {}): SessionLayerOptions["askPermission"] {
-  return async (check: PermissionCheck, signal: AbortSignal) => {
+export function createPermissionBridge(permission: PluginContext["permission"], context: PlanContext, options: BridgeOptions = {}): SessionLayerOptions["askPermission"] {
+  async function assertCheck(check: PermissionCheck, signal: AbortSignal): Promise<"allowed" | "denied"> {
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
     const token = (options.token ?? randomUUID)();
     const key = tokenKey(check.metadata);
@@ -72,7 +74,7 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
         sessionID: check.sessionID,
         action: check.action,
         resources: check.resources,
-        save: check.resources,
+        ...(check.save === undefined ? {} : { save: check.save }),
         metadata: { ...check.metadata, [key]: token },
         ...(check.agent === undefined ? {} : { agent: check.agent }),
       }).then(
@@ -95,5 +97,19 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
     } finally {
       signal.removeEventListener("abort", onAbort);
     }
+  }
+  return async ({ sessionID, agent, request }, signal) => {
+    if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
+    let plan;
+    try { plan = await (options.plan ?? planPermission)(request, agent, context); } catch {
+      if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
+      return "denied";
+    }
+    if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
+    if (plan.kind === "refused") return "denied";
+    for (const check of plan.checks) {
+      if (await assertCheck({ ...check, sessionID, agent }, signal) === "denied") return "denied";
+    }
+    return "allowed";
   };
 }
