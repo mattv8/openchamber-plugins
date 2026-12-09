@@ -14,6 +14,7 @@ import type { Agent, PromptRequest, SessionUpdate, ToolKind } from "@agentclient
 import { appendFileSync, createWriteStream, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 
 const logPath = process.env.FAKE_AGY_LOG;
@@ -42,6 +43,7 @@ const models = {
 };
 const selected = new Map<string, string>();
 const cancellations = new Map<string, () => void>();
+const directories = new Map<string, string>();
 log("startup", { pid: process.pid, argv: process.argv.slice(2), envNames: Object.keys(process.env) });
 
 const agent = (connection: AgentSideConnection): Agent => {
@@ -51,6 +53,40 @@ const agent = (connection: AgentSideConnection): Agent => {
     log("session/prompt", params);
     const { sessionId } = params;
     const text = params.prompt.filter((part) => part.type === "text").map((part) => part.text).join(" ");
+    const read = text.match(/\[agy-read:([^\]]+)\]/);
+    const run = text.match(/\[agy-run:([^\]]+)\]/);
+    if (read || run) {
+      const path = read ? resolve(directories.get(sessionId) ?? ".", read[1]!) : undefined;
+      const command = run?.[1];
+      const args = path ? { Path: path } : { CommandLine: command, WaitMsBeforeAsync: 5000, toolSummary: command };
+      const toolCall = {
+        toolCallId: randomUUID(),
+        name: path ? "read_file" : "run_command",
+        kind: path ? "read" as const : "execute" as const,
+        title: path ? `File ${read![1]}` : command!,
+        rawInput: args,
+        args,
+        ...(path ? { locations: [{ path }] } : {}),
+      };
+      await update(sessionId, { sessionUpdate: "tool_call", ...toolCall, status: "pending" });
+      const answer = await connection.requestPermission({
+        sessionId, toolCall,
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      });
+      log("permission-response", answer.outcome);
+      const allowed = answer.outcome.outcome === "selected" && answer.outcome.optionId === "allow";
+      let contents = "missing";
+      if (path && allowed) {
+        try { contents = readFileSync(path, "utf8"); } catch { /* Missing fixture file. */ }
+      }
+      await update(sessionId, {
+        sessionUpdate: "tool_call_update", toolCallId: toolCall.toolCallId,
+        status: allowed ? "completed" : "failed",
+        ...(path && allowed ? { content: [{ type: "content" as const, content: { type: "text" as const, text: contents } }] } : {}),
+      });
+      if (allowed) await message(sessionId, "permission: allow_once");
+      return { stopReason: "end_turn" as const };
+    }
     if (text.includes("[permission-withdraw]") || text.includes("[permission-then-die]")) {
       const controller = new AbortController();
       const pending = connection.request("session/request_permission", {
@@ -139,12 +175,14 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (process.env.FAKE_AGY_MODE === "silent-new") return await new Promise<never>(() => {});
       const sessionId = randomUUID();
       sessions.add(sessionId);
+      directories.set(sessionId, params.cwd);
       if (statePath) writeFileSync(statePath, JSON.stringify([...sessions]));
       return { sessionId, models };
     },
     resumeSession: (params) => {
       log("session/resume", params);
       if (!sessions.has(params.sessionId)) throw RequestError.invalidParams();
+      directories.set(params.sessionId, params.cwd);
       return { sessionId: params.sessionId, models, _meta: {} };
     },
     closeSession: async (params) => {
