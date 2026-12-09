@@ -70,6 +70,7 @@ No workflow file changes.
 - It uses `@openchamber/sdk@2.8.2` and requires OpenChamber 2.8.1 or later.
 - It is an extension that ships an OpenCode plugin through `contributes.opencodePlugin`. It has no page and no service process.
 - Its host test runs in OpenChamber 2.8.2 against the stand-in, with a `PATH` on which `agy` resolves to the stand-in.
+- `@opencode/core` is a pinned dev dependency for two things only: the bundle includes its shell scanner (`@opencode/core/shell/scan`), and `tests/permission/shell-scan.test.ts` compares the plugin's port of the scanner's wrapper with the real one. It makes a fresh install about 300 MB larger; nothing else from it ships. When moving the pin to the OpenCode version the plugin targets, run `bun test plugins/antigravity/tests/permission plugins/antigravity/tests/acp/permission.test.ts`, then compare OpenCode's `src/file-access.ts` and `src/permission/policy.ts` with the ports in `plugins/antigravity/src/plugin/permission/`, and its `src/shell/permissions.ts` with the request planner in `plugins/antigravity/src/plugin/acp/permission.ts`.
 
 ## Screenshots
 

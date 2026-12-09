@@ -8,6 +8,7 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 
 - The plugin starts one program, `agy acp`, without a shell. It reads no CLI credentials or config and calls no Google API.
 - Only messages the user submitted reach the CLI. Titles and compaction summaries are answered locally without a model (`side-requests.ts`), because answering them through the CLI would make it a raw model proxy.
+- Feedback the user types when rejecting a permission request is the one other text that reaches the CLI: word for word, as the next prompt of the same turn (`acp/session.ts`). Its only source is `Permission.CorrectedError` behind `Tool.Error`; a deny rule's reason (`Permission.BlockedError`) is not user text and is never sent.
 - Subagent results, shell output, system updates and compaction summaries stay in OpenCode.
 - OpenChamber's agent tools are not offered to the CLI. The maintainer declined an MCP bridge for them, and the README says the tools are unavailable during an Antigravity turn.
 - The child process gets the server's environment without variables whose names start with `OPENCODE_` or `OPENCHAMBER_` (`acp/child-env.ts`).
@@ -23,6 +24,16 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - The plugin never sets the CLI's mode, so the CLI keeps its default, which asks before edits and commands. Each request is checked against the current agent's OpenCode permission rules (`permission-bridge.ts`).
 - The plugin never answers `allow_always`. "Always" saves a rule in OpenChamber for the project.
 - A request without an allow-once option is refused without a prompt. A turn without an identifiable agent is refused.
+- Each request makes the assertions OpenCode 2.4.5 makes for its own tools, in OpenCode's order (`acp/permission.ts`): `external_directory` for targets outside `location.directory` and `location.project.directory`, then the tool's own action with OpenCode's resource and `save` (`*` for reads and edits, the scanner's prefix per command). These were captured from a running OpenCode, not inferred. The first assertion that is not allowed ends the sequence.
+- The ports keep OpenCode's control flow so a newer version diffs cleanly: `permission/file-access.ts` (`src/file-access.ts`), `permission/shell-scan.ts` (`src/shell/parse.ts`, around `@opencode/core/shell/scan`, which the bundle includes as is) and `permission/policy.ts` (`hasDeny`). `tests/permission/shell-scan.test.ts` runs the real wrapper from the pinned `@opencode/core` against the port.
+- Targets are `toolCall.locations` together with agy's `Path`. A command runs in the session's folder, because agy sends no working directory; its `locations`, if a CLI sends any, join the external check, which is stricter than OpenCode.
+- The one place the plugin is looser than OpenCode: a path that is outside lexically but inside after resolving symlinks counts as inside, because a CLI may report resolved paths (`/private/var` for a `/var` project). It applies only when every unresolved part of the path does not exist; a dangling symlink keeps the path outside.
+- A command the scanner cannot read keeps OpenCode's fallback: one `external_directory` request for any known outside folder (working directory, `locations`) followed by `*`, then `shell` on the whole command, neither with `save`. It is refused when the agent's rules followed by the session's can reach a `shell` deny, as OpenCode's `UnverifiableError` does. Session overrides kept elsewhere are not read, so the plugin can refuse where OpenCode would ask; a failed read of the rules refuses.
+- `search` and `fetch` requests are always refused. The plugin cannot see their search term or URL, and checking a title instead lets a scoped `ask` or `deny` rule slip, so they wait until a real CLI sends them and their fields are known.
+- A request whose `locations` or `Path` names a URL is refused before planning. ACP defines locations as file paths, and resolving a URL as one would count it as inside the project and skip every check but `antigravity`.
+- What the plugin refuses on its own (a command the scanner cannot read under a shell deny, any search or fetch, a URL target) and planning errors are logged with a fixed message and no paths, commands or rules. A request refused for lacking an allow-once option is not logged, and neither is a denial by a rule or by the user, which OpenChamber shows.
+- Paths among a command's arguments are not checked, as in OpenCode. Asking for them would prompt on every `ls ../x` that OpenCode lets through.
+- An edit prompt carries no `metadata.files`, so OpenChamber shows no preview of the change. The CLI's request carries a diff that could become one.
 
 ## Context window
 
@@ -58,12 +69,20 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page and no service process.
 - `engines.openchamber` is `>=2.8.1`. The host test covers 2.8.2.
 
+## What the real CLI sends
+
+Seen in the recorded runs of agy 1.5 with a signed-in account, in OpenChamber 2.9.0 with OpenCode 2.4.5; other versions or prompts may send more. The stand-in (`tests/fixtures/fake-agent.ts`) copies the read and command shapes.
+
+- `read_file` (kind `read`): `Path`, sometimes `StartLine` and `EndLine`. `edit_file` (kind `edit`): `Path`, `Target`, `Replacement`. `write_file` (kind `edit`): `Path`, `Content`, `Append`. Each carries the absolute path in `Path` and in `locations`, and an edit's permission request can carry a diff.
+- `run_command` (kind `execute`): `CommandLine`, `WaitMsBeforeAsync`, `toolSummary`, with no `locations` and no working directory; it runs in the ACP session's `cwd`. The title is the command.
+- It searches, lists, finds and fetches through `run_command` (`rg`, `ls`, `find`, `curl`). No `search` or `fetch` kind has been seen.
+- It asks before reads only outside its project. Permission options are `allow_once` and `reject_once`. After `reject_once` it ends the turn without text.
+- `usage_update` arrives on every turn.
+
 ## Unverified against the real CLI
 
-No turn has run against a working Antigravity account. The stand-in encodes these as assumptions; delete a line when a real run confirms it.
+Delete a line when a real run confirms it.
 
-- the tool kinds and argument shapes the CLI sends;
-- the shape of its permission requests, and what cancel does while one is open;
-- whether `usage_update` arrives on every turn;
-- anything on Windows.
+- what cancel does while a permission request is open;
+- anything on Windows;
 - the provider connection in an OpenCode that OpenChamber did not start, and in a remote workspace.
