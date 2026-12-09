@@ -12,6 +12,8 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+The bundle includes the portable shell scanner from `@opencode/core` 2.4.5, and `src/plugin/permission/shell-scan.ts` ports its `shell/parse` wrapper; both are under the MIT License above.
+
 Process handling ideas came from [openchamber/openchamber pull request #6240](https://github.com/openchamber/openchamber/pull/6240).
 
 The bundle includes `@agentclientprotocol/sdk` 1.6.0, licensed under Apache License 2.0. Its license is in `assets/APACHE-2.0.txt`.
