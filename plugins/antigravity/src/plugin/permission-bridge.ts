@@ -123,7 +123,9 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
     }
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
     if (plan.kind === "refused") {
-      options.warn?.(plan.action
+      options.warn?.(plan.reason === "unsupported-target"
+        ? "Antigravity: request refused because it names a target that is not a file path."
+        : plan.action
         ? `Antigravity: ${plan.action === "grep" ? "search refused because the plugin cannot see its search term" : "fetch refused because the plugin cannot see its URL"}.`
         : `Antigravity: command the scanner cannot analyze refused because a shell deny rule applies or policy could not be read (reason: ${plan.reason}).`);
       return "denied";

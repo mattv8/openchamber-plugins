@@ -61,6 +61,27 @@ test("checks both locations and input paths and execute locations", async () => 
   expect(planned.kind === "checks" && planned.checks[0]?.resources).toEqual(["/outside/*"]);
 });
 
+test("rejects URL-shaped paths before planning any kind and accepts Windows drive paths", async () => {
+  let reads = 0;
+  const context = { paths: { directory: "C:\\project", projectDirectory: "C:\\project", home: "C:\\home", rules: path.win32 }, shell: "/bin/sh", rules: async () => { reads++; return []; } };
+  const calls: RequestPermissionRequest["toolCall"][] = [
+    { toolCallId: "t", kind: "other", locations: [{ path: "https://example.com" }] },
+    { toolCallId: "t", kind: "read", rawInput: { Path: "custom+v1://example.com/file" } },
+    { toolCallId: "t", kind: "execute", locations: [{ path: "https://example.com" }], rawInput: { CommandLine: "echo '" } },
+    { toolCallId: "t", kind: "fetch", locations: [{ path: "https://example.com" }] },
+  ];
+  for (const toolCall of calls) {
+    expect(await planPermission({ sessionId: "s", toolCall, options: [] }, "build", context, "opencode-session"))
+      .toEqual({ kind: "refused", reason: "unsupported-target" });
+  }
+  expect(reads).toBe(0);
+  for (const value of ["C:\\project\\file", "C:/project/file", "C://project/file"]) {
+    const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind: "read", rawInput: { Path: value } }, options: [] };
+    const result = await planPermission(request, "build", context, "opencode-session");
+    expect(result.kind === "checks" && result.checks[0]?.action).toBe("read");
+  }
+});
+
 test("refuses search and fetch without reading policy", async () => {
   for (const [kind, action] of [["search", "grep"], ["fetch", "webfetch"]] as const) {
     const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind, title: "unknown" }, options: [] };
