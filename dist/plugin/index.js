@@ -11763,16 +11763,16 @@ var STORAGE_WARNING = LOG_PREFIX + "Could not save the Antigravity provider conn
 var DEFAULT_DEADLINE_MS = 1e4;
 var DEFAULT_CLEAR_RETRY_DELAYS_MS = [1000, 5000, 30000];
 function isInstance(value) {
-  return typeof value === "object" && value !== null && "withdraw" in value && typeof value.withdraw === "function" && "recovered" in value && typeof value.recovered === "function";
+  return typeof value === "object" && value !== null && "recovered" in value && typeof value.recovered === "function";
 }
 function isSharedState(value) {
-  return typeof value === "object" && value !== null && "lock" in value && value.lock instanceof Promise && "reservation" in value && (value.reservation === undefined || value.reservation instanceof Promise) && "connectionSeen" in value && typeof value.connectionSeen === "boolean" && "abandoned" in value && typeof value.abandoned === "boolean" && "instances" in value && value.instances instanceof Set && Array.from(value.instances).every(isInstance);
+  return typeof value === "object" && value !== null && "lock" in value && value.lock instanceof Promise && "reservation" in value && (value.reservation === undefined || value.reservation instanceof Promise) && "connectionSeen" in value && typeof value.connectionSeen === "boolean" && "abandoned" in value && typeof value.abandoned === "boolean" && "reportCounter" in value && typeof value.reportCounter === "number" && Number.isSafeInteger(value.reportCounter) && value.reportCounter >= 0 && "instances" in value && value.instances instanceof Set && Array.from(value.instances).every(isInstance);
 }
 function sharedState() {
   const current = Reflect.get(globalThis, STATE_KEY);
   if (isSharedState(current))
     return current;
-  const state = { lock: Promise.resolve(), reservation: undefined, connectionSeen: false, abandoned: false, instances: new Set };
+  const state = { lock: Promise.resolve(), reservation: undefined, connectionSeen: false, abandoned: false, reportCounter: 0, instances: new Set };
   Reflect.set(globalThis, STATE_KEY, state);
   return state;
 }
@@ -11837,10 +11837,13 @@ function createRetry(delays) {
 function createProviderConnection(options) {
   const integration = options.integration;
   const shared = sharedState();
-  let enabled = integration !== undefined && typeof integration.transform === "function" && typeof integration.reload === "function" && typeof integration.connect?.external === "function" && typeof integration.connection?.active === "function" && typeof integration.connection?.status === "function";
+  const supportsIntegration = integration !== undefined && typeof integration.transform === "function" && typeof integration.reload === "function" && typeof integration.connect?.external === "function" && typeof integration.connection?.active === "function" && typeof integration.connection?.status === "function";
   let closed = false;
-  let registration;
-  let failure;
+  let autoConnectAllowed = true;
+  let replayOwed = false;
+  let registrationRejected = false;
+  let pendingReplay;
+  let latestReport = 0;
   let pendingReload = Promise.resolve();
   let pendingStatus = Promise.resolve();
   let reported;
@@ -11857,27 +11860,10 @@ function createProviderConnection(options) {
       options.warn(message);
     } catch {}
   };
-  const ready = () => enabled && !closed && options.isOwned();
-  const fail = (warn = true) => {
-    if (failure)
-      return failure;
-    if (!enabled || closed || !integration)
-      return Promise.resolve();
-    enabled = false;
-    if (warn)
-      warnOnce(CONNECT_WARNING);
-    failure = (async () => {
-      try {
-        if (!closed)
-          await integration.reload();
-      } catch {
-        if (!closed)
-          await registration?.dispose().catch(() => {
-            return;
-          });
-      }
-    })();
-    return failure;
+  const ready = () => supportsIntegration && !closed && options.isOwned();
+  const stopAutoConnect = () => {
+    autoConnectAllowed = false;
+    warnOnce(CONNECT_WARNING);
   };
   const saveFlag = async () => {
     if (closed || flagKnown)
@@ -11966,10 +11952,9 @@ function createProviderConnection(options) {
     }
   });
   const instance = {
-    withdraw: () => {
-      fail();
-    },
-    recovered: () => {
+    recovered: (seenAt) => {
+      if (latestReport > seenAt)
+        return;
       cancelClearRetry();
       clearStatus(clearRetry.current());
     }
@@ -12002,23 +11987,19 @@ function createProviderConnection(options) {
         shared.reservation = undefined;
     }
   };
-  const abandon = () => {
-    shared.abandoned = true;
-    for (const item of shared.instances)
-      item.withdraw();
-  };
   const attempt = async () => {
     if (!integration || !ready())
       return {};
-    if (shared.abandoned)
-      return { abandoned: true };
     if (shared.reservation) {
       try {
         const settled = await deadline(shared.reservation, options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-        if (settled.expired)
-          return { failed: true };
+        if (settled.expired) {
+          warnOnce(STORAGE_WARNING);
+          return {};
+        }
       } catch {
-        return { failed: true };
+        warnOnce(STORAGE_WARNING);
+        return {};
       }
       if (!ready())
         return {};
@@ -12027,7 +12008,8 @@ function createProviderConnection(options) {
     const reads = await deadline(readConnection(() => valid && ready()), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
     if (reads.expired) {
       valid = false;
-      return { failed: true };
+      warnOnce(STORAGE_WARNING);
+      return {};
     }
     if (!ready())
       return {};
@@ -12042,35 +12024,39 @@ function createProviderConnection(options) {
         saveFlag();
       return {};
     }
+    if (!autoConnectAllowed || shared.abandoned)
+      return {};
     if (record !== "pending") {
       try {
         const reserved = await deadline(reserveFlag(), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
         if (reserved.expired) {
           warnOnce(STORAGE_WARNING);
-          return { storageFailed: true };
+          return {};
         }
       } catch {
         warnOnce(STORAGE_WARNING);
-        return { storageFailed: true };
+        return {};
       }
     }
     if (!ready())
       return {};
     const rechecked = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (rechecked.expired)
-      return { failed: true };
+    if (rechecked.expired) {
+      warnOnce(STORAGE_WARNING);
+      return {};
+    }
     if (rechecked.value) {
       shared.connectionSeen = true;
       saveFlag();
       return { active: rechecked.value };
     }
-    if (!ready() || shared.connectionSeen)
+    if (!ready() || shared.connectionSeen || !autoConnectAllowed || shared.abandoned)
       return {};
     let written;
     try {
       written = await deadline(connect(), options.connectDeadlineMs ?? DEFAULT_DEADLINE_MS);
     } catch {
-      return { failed: true };
+      return { connectFailed: true };
     }
     if (written.expired) {
       shared.abandoned = true;
@@ -12079,33 +12065,48 @@ function createProviderConnection(options) {
     if (!ready())
       return {};
     const refreshed = await deadline(integration.connection.active(PROVIDER_ID), options.readDeadlineMs ?? DEFAULT_DEADLINE_MS);
-    if (refreshed.expired)
-      return { failed: true };
+    if (refreshed.expired) {
+      warnOnce(STORAGE_WARNING);
+      return {};
+    }
     return refreshed.value ? { active: refreshed.value } : {};
   };
-  return {
-    register: async () => {
-      if (!enabled || closed || !integration)
+  const retryReplay = () => {
+    if (pendingReplay)
+      return pendingReplay;
+    if (!replayOwed || registrationRejected || !ready() || !integration)
+      return Promise.resolve();
+    const retry = pendingReload.then(async () => {
+      if (!replayOwed || registrationRejected || !ready())
         return;
-      if (shared.abandoned) {
-        await fail();
-        return;
-      }
-      shared.instances.add(instance);
-      let finishRegistration = () => {};
-      const registrationReady = new Promise((resolve) => {
-        finishRegistration = resolve;
-      });
+      replayOwed = false;
       try {
-        registration = await integration.transform((editor) => {
+        await integration.reload();
+      } catch {
+        replayOwed = true;
+        warnOnce(CONNECT_WARNING);
+      }
+    });
+    pendingReload = retry;
+    pendingReplay = retry.finally(() => {
+      pendingReplay = undefined;
+    });
+    return pendingReplay;
+  };
+  const connection = {
+    register: async () => {
+      if (!supportsIntegration || closed || !integration)
+        return;
+      shared.instances.add(instance);
+      try {
+        return await integration.transform((editor) => {
           if (!ready())
             return;
           try {
             editor.method.update({ integrationID: PROVIDER_ID, method: { id: METHOD_ID, type: "external", label: "Antigravity CLI sign-in" } });
           } catch {
-            queueMicrotask(() => {
-              registrationReady.then(() => fail());
-            });
+            replayOwed = true;
+            stopAutoConnect();
             return;
           }
           try {
@@ -12114,28 +12115,24 @@ function createProviderConnection(options) {
             });
           } catch {}
         });
-        return registration;
       } catch {
-        await fail();
+        registrationRejected = true;
+        stopAutoConnect();
         return;
-      } finally {
-        finishRegistration();
       }
     },
     ownershipChanged: () => {
-      if (!enabled || closed || !integration)
+      if (!supportsIntegration || closed || !integration)
         return Promise.resolve();
       pendingReload = pendingReload.then(async () => {
-        if (closed || !enabled)
+        if (closed || registrationRejected)
           return;
-        if (shared.abandoned) {
-          await fail();
-          return;
-        }
+        replayOwed = false;
         try {
           await integration.reload();
         } catch {
-          await fail();
+          replayOwed = true;
+          warnOnce(CONNECT_WARNING);
         }
       });
       return pendingReload;
@@ -12143,41 +12140,36 @@ function createProviderConnection(options) {
     signedIn: async () => {
       if (!ready() || !integration)
         return;
+      const seenAt = shared.reportCounter;
       await pendingReload;
+      if (!ready())
+        return;
+      await retryReplay();
       if (!ready())
         return;
       let outcome;
       try {
         outcome = await withLock(shared, attempt);
       } catch {
-        outcome = { failed: true };
+        warnOnce(STORAGE_WARNING);
+        outcome = {};
       }
-      if (outcome.abandoned) {
-        abandon();
-        await fail();
-        return;
-      }
-      if (outcome.storageFailed) {
-        await fail(false);
-        return;
-      }
-      if (outcome.failed) {
-        await fail();
-        return;
-      }
-      if (ready() && outcome.active) {
+      if (outcome.abandoned || outcome.connectFailed)
+        stopAutoConnect();
+      if (ready()) {
         for (const item of shared.instances)
-          item.recovered();
+          item.recovered(seenAt);
         await pendingStatus;
       }
     },
     signInNeeded: async (message) => {
       if (!ready() || !integration)
         return;
-      if (shared.abandoned) {
-        await fail();
+      latestReport = ++shared.reportCounter;
+      await pendingReload;
+      await retryReplay();
+      if (!ready())
         return;
-      }
       await reportStatus(message);
     },
     close: () => {
@@ -12187,6 +12179,7 @@ function createProviderConnection(options) {
       shared.instances.delete(instance);
     }
   };
+  return connection;
 }
 
 // plugins/antigravity/src/plugin/side-requests.ts
@@ -12618,7 +12611,7 @@ function offerProvider(editor, state, hasBinary) {
     return toModelInfo(group, window);
   });
   editor.add({
-    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "auto", package: PROVIDER_PACKAGE },
+    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE },
     models
   });
 }
