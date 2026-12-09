@@ -76,6 +76,8 @@ The CLI's tool calls show as Read, Edit, Delete, Move, Search, Shell, Think, Fet
 
 Earlier messages from before you switched to Antigravity do not reach the CLI. The chat says so once. OpenCode's fork and revert do not reach it. A message sent during a turn does not change that turn; it is delivered with the next request. OpenChamber's own agent tools are unavailable during an Antigravity turn.
 
+When you switch a session from Antigravity to a model from another provider, that model sees each of the CLI's tool calls as text, with the tool, its input and its result.
+
 Text you did not submit, including subagent results, shell output, compaction summaries and system updates, never reaches the CLI. When a turn starts with nothing new from you, the reply says so and nothing is sent.
 
 The plugin notes each message when you submit it and clears the note just before handing the message to the CLI. A message without a note is never sent, so a message is handed over at most once, and a forked session does not resend its parent's messages. If the note cannot be cleared, the message is not sent and the turn fails with "Antigravity could not record this message, so it was not sent. It goes out with your next message." If a turn fails before a message reaches the CLI, for example because the CLI was not found, that message is sent with your next message. The plugin keeps at most 50 submitted messages per session that have not been sent, and messages you sent while another model was answering are not sent to the CLI when you switch to an Antigravity model.
