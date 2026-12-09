@@ -34,7 +34,7 @@ export interface ProviderEditor {
 }
 
 type ModelRef = { readonly id: string; readonly providerID: string };
-type Message = { readonly id?: string; readonly role: "system" | "user" | "assistant" | "tool"; readonly content: readonly { readonly type: string; readonly text?: string }[]; readonly metadata?: Record<string, unknown> };
+export type Message = { readonly id?: string; readonly role: "system" | "user" | "assistant" | "tool"; readonly content: readonly { readonly type: string; readonly text?: string; readonly id?: string; readonly name?: string; readonly input?: unknown; readonly providerExecuted?: boolean; readonly result?: unknown; readonly cache?: unknown }[]; readonly metadata?: Record<string, unknown> };
 type SessionRequest = {
   readonly sessionID: string;
   readonly model: ModelRef;
@@ -59,6 +59,7 @@ type SessionHooks = {
   };
   title: SessionRequest & { result?: string };
   context: SessionContext;
+  generate: SessionContext;
   compaction: SessionContext & { result?: { summary: string; native?: unknown; metadata?: Record<string, unknown>; tokens?: unknown } };
   retry: {
     readonly sessionID: string;

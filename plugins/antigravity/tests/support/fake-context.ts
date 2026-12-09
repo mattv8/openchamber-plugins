@@ -1,4 +1,4 @@
-import type { ConnectionInfo, ConnectionStatus, IntegrationEditor, ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration } from "../../src/plugin/host.js";
+import type { ConnectionInfo, ConnectionStatus, IntegrationEditor, Message, ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration } from "../../src/plugin/host.js";
 import { PROVIDER_ID } from "../../src/plugin/catalog.js";
 
 type StorageValue = Parameters<PluginContext["storage"]["set"]>[1];
@@ -9,7 +9,6 @@ type AiSdkInput = Parameters<AiSdkCallback>[0];
 
 // Mirrors the host's session hook inputs. The context object below must satisfy PluginContext, so drift fails to compile.
 type ModelRef = { readonly id: string; readonly providerID: string };
-type Message = { readonly id?: string; readonly role: "system" | "user" | "assistant" | "tool"; readonly content: readonly { readonly type: string; readonly text?: string }[]; readonly metadata?: Record<string, unknown> };
 interface SessionRequest {
   readonly sessionID: string;
   readonly model: ModelRef;
@@ -22,6 +21,7 @@ interface SessionHookInputs {
   "model.request": { readonly sessionID: string; readonly agent: string; readonly model: ModelRef; readonly kind: "primary" | "title" | "compaction" | "generate"; baseURL?: string; headers: Record<string, string> };
   title: SessionRequest & { result?: string };
   context: SessionRequest & { readonly agent: string; tools: Record<string, { description: string; input: unknown }> };
+  generate: SessionRequest & { readonly agent: string; tools: Record<string, { description: string; input: unknown }> };
   compaction: SessionRequest & {
     readonly agent: string;
     tools: Record<string, { description: string; input: unknown }>;
