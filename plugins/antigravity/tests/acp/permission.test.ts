@@ -15,7 +15,7 @@ test("an outside read asks for its directory before reading", async () => {
     const file = path.join(outside, "file");
     const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind: "read", title: "Read", rawInput: { Path: file } }, options: [] };
     const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
-    expect(await planPermission(request, "build", context)).toEqual({ kind: "checks", checks: [
+    expect(await planPermission(request, "build", context, "opencode-session")).toEqual({ kind: "checks", checks: [
       { action: "external_directory", resources: [path.join(outside, "*")], save: [path.join(outside, "*")], metadata: { filepath: file, parentDir: outside } },
       { action: "read", resources: [file], save: ["*"], metadata: { title: "Read", kind: "read", rawInput: { Path: file } } },
     ] });
@@ -34,7 +34,7 @@ test("plans file kinds, search, fetch and other targets", async () => {
     await mkdir(path.join(repo, ".git"), { recursive: true });
     const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
     const plan = (kind: "read" | "edit" | "delete" | "move" | "search" | "fetch" | "other", target?: string) =>
-      planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind, title: "Title", ...(target ? { locations: [{ path: target }] } : {}) }, options: [] }, "build", context);
+      planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind, title: "Title", ...(target ? { locations: [{ path: target }] } : {}) }, options: [] }, "build", context, "opencode-session");
     const metadata = (kind: string) => ({ title: "Title", kind, rawInput: undefined });
     const external = (folder: string, file: string, save: string) => ({ action: "external_directory", resources: [path.join(folder, "*")], save: [path.join(save, "*")], metadata: { filepath: file, parentDir: folder } });
     const file = path.join(outside, "file");
@@ -45,13 +45,33 @@ test("plans file kinds, search, fetch and other targets", async () => {
       expect(await plan(kind, repoFile)).toEqual({ kind: "checks", checks: [external(path.dirname(repoFile), repoFile, repo), { action, resources: [repoFile], save: ["*"], metadata: metadata(kind) }] });
     }
     expect(await plan("read", path.join(directory, "file"))).toEqual({ kind: "checks", checks: [{ action: "read", resources: ["file"], save: ["*"], metadata: metadata("read") }] });
-    expect(await plan("search", file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action: "grep", resources: [file], save: ["*"], metadata: metadata("search") }] });
+    expect(await plan("search", file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action: "grep", resources: ["Title"], save: ["*"], metadata: metadata("search") }] });
     expect(await plan("read")).toEqual({ kind: "checks", checks: [{ action: "external_directory", resources: ["*"], metadata: {} }, { action: "read", resources: ["Title"], save: ["*"], metadata: metadata("read") }] });
     expect(await plan("fetch")).toEqual({ kind: "checks", checks: [{ action: "webfetch", resources: ["Title"], save: ["Title"], metadata: metadata("fetch") }] });
     expect(await plan("fetch", file)).toEqual({ kind: "checks", checks: [{ action: "webfetch", resources: [file], save: [file], metadata: metadata("fetch") }] });
     expect(await plan("other", file)).toEqual({ kind: "checks", checks: [external(outside, file, outside), { action: "antigravity", resources: [file], save: [file], metadata: metadata("other") }] });
     expect(await plan("other")).toEqual({ kind: "checks", checks: [{ action: "antigravity", resources: ["Title"], save: ["Title"], metadata: metadata("other") }] });
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("checks both locations and input paths and execute locations", async () => {
+  const context = { paths: { directory: "/project", projectDirectory: "/project", home: "/home" }, shell: "/bin/sh", rules: async () => [] };
+  const read: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind: "read", locations: [{ path: "/project/file" }], rawInput: { Path: "/outside/file" } }, options: [] };
+  const result = await planPermission(read, "build", context, "opencode-session");
+  expect(result.kind === "checks" && result.checks[0]?.resources).toEqual(["/outside/*"]);
+  const execute: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind: "execute", locations: [{ path: "/outside/file" }], rawInput: { CommandLine: "ls" } }, options: [] };
+  const planned = await planPermission(execute, "build", context, "opencode-session");
+  expect(planned.kind === "checks" && planned.checks[0]?.resources).toEqual(["/outside/*"]);
+});
+
+test("refuses unknown search and fetch targets when relevant deny rules or policy errors exist", async () => {
+  for (const [kind, action] of [["search", "grep"], ["fetch", "webfetch"]] as const) {
+    const request: RequestPermissionRequest = { sessionId: "s", toolCall: { toolCallId: "t", kind, title: "unknown" }, options: [] };
+    const base = { paths: { directory: "/project", projectDirectory: "/project", home: "/home" }, shell: "/bin/sh" };
+    expect((await planPermission(request, "build", { ...base, rules: async () => [{ action, resource: "secret*", effect: "deny" }] }, "opencode-session")).kind).toBe("refused");
+    expect((await planPermission(request, "build", { ...base, rules: async () => { throw new Error("failure"); } }, "opencode-session")).kind).toBe("refused");
+    expect((await planPermission(request, "build", { ...base, rules: async () => [] }, "opencode-session")).kind).toBe("checks");
+  }
 });
 
 test("plans shell commands and opaque fallbacks", async () => {
@@ -62,7 +82,7 @@ test("plans shell commands and opaque fallbacks", async () => {
     await mkdir(directory);
     await mkdir(outside);
     const context = { paths: { directory, projectDirectory: directory, home: root }, shell: "/bin/sh", rules: async () => [] };
-    const run = (rawInput: Record<string, unknown>, overrides: PlanContext = context) => planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind: "execute", title: "Run", rawInput }, options: [] }, "build", overrides);
+    const run = (rawInput: Record<string, unknown>, overrides: PlanContext = context) => planPermission({ sessionId: "s", toolCall: { toolCallId: "t", kind: "execute", title: "Run", rawInput }, options: [] }, "build", overrides, "opencode-session");
     const shell = (rawInput: Record<string, unknown>, resources: string[], save: string[]) => ({ action: "shell", resources, save, metadata: { title: "Run", kind: "execute", rawInput } });
     const external = { action: "external_directory", resources: [path.join(outside, "*")], save: [path.join(outside, "*")], metadata: { filepath: outside, parentDir: outside } };
     for (const [command, resources, saves] of [

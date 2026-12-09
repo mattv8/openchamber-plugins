@@ -169,11 +169,46 @@ test("aborting the second check cleans up only its token", async () => {
 
 test("refused and failed plans do not assert", async () => {
   let count = 0;
+  const warnings: string[] = [];
   const permission = fake({ async assert() { count++; } });
   const opaque = { ...input, request: { ...request, toolCall: { toolCallId: "tool", kind: "execute" as const, rawInput: { CommandLine: "echo '" } } } };
   const deny = { ...context, rules: async () => [{ action: "shell", resource: "*", effect: "deny" as const }] };
-  expect(await createPermissionBridge(permission, deny)(opaque, new AbortController().signal)).toBe("denied");
+  expect(await createPermissionBridge(permission, deny, { warn: (message) => warnings.push(message) })(opaque, new AbortController().signal)).toBe("denied");
   const broken = { ...input, request: { ...request, toolCall: { ...request.toolCall, rawInput: { Path: "/outside/\0" } } } };
-  expect(await createPermissionBridge(permission, context)(broken, new AbortController().signal)).toBe("denied");
+  expect(await createPermissionBridge(permission, context, { warn: (message) => warnings.push(message) })(broken, new AbortController().signal)).toBe("denied");
   expect(count).toBe(0);
+  expect(warnings).toHaveLength(2);
+  expect(warnings[0]).toContain("unterminated-quote");
+  expect(warnings[1]).toContain("TypeError");
+  expect(warnings.join(" ")).not.toContain("/outside/");
+});
+
+test("passes the OpenCode session ID to the policy reader for opaque commands", async () => {
+  let assertions = 0;
+  const opaque = { ...input, request: { ...request, toolCall: { toolCallId: "tool", kind: "execute" as const, rawInput: { CommandLine: "echo '" } } } };
+  const ask = createPermissionBridge(fake({ async assert() { assertions++; } }), {
+    ...context, rules: async (agent, sessionID) => {
+      expect(agent).toBe("build");
+      expect(sessionID).toBe("session");
+      return [{ action: "shell", resource: "*", effect: "deny" }];
+    },
+  });
+  expect(await ask(opaque, new AbortController().signal)).toBe("denied");
+  expect(assertions).toBe(0);
+});
+
+test("unknown searches and fetches warn and deny without assertions", async () => {
+  for (const [kind, action] of [["search", "grep"], ["fetch", "webfetch"]] as const) {
+    const warnings: string[] = [];
+    let assertions = 0;
+    const ask = createPermissionBridge(fake({ async assert() { assertions++; } }), {
+      ...context, rules: async () => [{ action, resource: "secret*", effect: "deny" }],
+    }, { warn: (message) => warnings.push(message) });
+    const unknown = { ...input, request: { ...request, toolCall: { toolCallId: "tool", kind, title: "secret title" } } };
+    expect(await ask(unknown, new AbortController().signal)).toBe("denied");
+    expect(assertions).toBe(0);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(kind);
+    expect(warnings[0]).not.toContain("secret");
+  }
 });

@@ -13,11 +13,19 @@ interface BridgeOptions {
   readonly token?: () => string;
   readonly delay?: (milliseconds: number) => Promise<void>;
   readonly plan?: typeof planPermission;
+  readonly warn?: (message: string) => void;
 }
 
 function hasErrorName(error: unknown, name: string): boolean {
   return typeof error === "object" && error !== null
     && (("_tag" in error && error._tag === name) || ("name" in error && error.name === name));
+}
+
+function planningErrorName(error: unknown): string {
+  if (error instanceof TypeError) return "TypeError";
+  if (error instanceof RangeError) return "RangeError";
+  if (error instanceof SyntaxError) return "SyntaxError";
+  return "Error";
 }
 
 function tokenKey(metadata: Record<string, unknown>): string {
@@ -108,12 +116,18 @@ export function createPermissionBridge(permission: PluginContext["permission"], 
   return async ({ sessionID, agent, request }, signal) => {
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
     let plan;
-    try { plan = await (options.plan ?? planPermission)(request, agent, context); } catch {
+    try { plan = await (options.plan ?? planPermission)(request, agent, context, sessionID); } catch (error) {
       if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
+      options.warn?.(`Antigravity: permission planning failed (${planningErrorName(error)}).`);
       return "denied";
     }
     if (signal.aborted) throw new DOMException("Permission interrupted", "AbortError");
-    if (plan.kind === "refused") return "denied";
+    if (plan.kind === "refused") {
+      options.warn?.(plan.action
+        ? `Antigravity: ${plan.action === "grep" ? "search" : "fetch"} refused because its unknown target may match a deny rule or policy could not be read.`
+        : `Antigravity: command the scanner cannot analyze refused because a shell deny rule applies or policy could not be read (reason: ${plan.reason}).`);
+      return "denied";
+    }
     for (const check of plan.checks) {
       const outcome = await assertCheck({ ...check, sessionID, agent }, signal);
       if (outcome !== "allowed") return outcome;

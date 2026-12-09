@@ -299,6 +299,44 @@ function noticeOnly(parts: readonly LanguageModelV3StreamPart[]): void {
   expect(partsOfType(parts, "finish")[0]?.finishReason.unified).toBe("stop");
 }
 
+test.each([
+  ["session deny", "session"],
+  ["agent deny", "agent"],
+  ["agent read failure", "agent-error"],
+  ["session read failure", "session-error"],
+  ["no deny", "allow"],
+] as const)("opaque shell through setup: %s", async (_description, scenario) => {
+  const { fake, logPath, warnings } = await start({ cache: CACHE });
+  const deny = { action: "shell", resource: "rm *", effect: "deny" as const };
+  const assertions: Parameters<FakeContext["permission"]["assert"]>[0][] = [];
+  const reads: string[] = [];
+  Object.assign(fake.context.agent, {
+    get: async ({ agentID, location }: Parameters<typeof fake.context.agent.get>[0]) => {
+      reads.push(`agent:${agentID}:${location.directory}`);
+      if (scenario === "agent-error") throw new Error("agent unavailable");
+      return { data: { permissions: scenario === "agent" ? [deny] : [] } };
+    },
+  });
+  Object.assign(fake.context.session, {
+    get: async ({ sessionID }: Parameters<typeof fake.context.session.get>[0]) => {
+      reads.push(`session:${sessionID}`);
+      if (scenario === "session-error") throw new Error("session unavailable");
+      return { permissions: scenario === "session" ? [deny] : [] };
+    },
+  });
+  Object.assign(fake.permission, { assert: async (value: Parameters<FakeContext["permission"]["assert"]>[0]) => { assertions.push(value); } });
+  const model = await openModel(fake);
+  const text = "[agy-run:echo ']";
+  await runTurn(model, await submit(fake, text), userPrompt(text));
+  const records = await readRecords(logPath);
+  const answer = records.find((record) => record.method === "permission-response");
+  expect(answer?.params).toEqual({ outcome: "selected", optionId: scenario === "allow" ? "allow" : "deny" });
+  expect(reads[0]).toBe(`agent:build:${dir}`);
+  if (scenario !== "agent-error") expect(reads[1]).toBe(`session:${SESSION_ID}`);
+  expect(assertions.map((item) => item.action)).toEqual(scenario === "allow" ? ["external_directory", "shell"] : []);
+  if (scenario !== "allow") expect(warnings.some((message) => message.includes("unterminated-quote"))).toBe(true);
+});
+
 test("offers no provider and sets no title without a binary or cached models", async () => {
   const { fake } = await start({ binary: { present: false } });
   expect(fake.runTransform()).toEqual([]);

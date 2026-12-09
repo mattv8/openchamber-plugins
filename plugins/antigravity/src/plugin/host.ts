@@ -104,6 +104,7 @@ export interface PluginContext {
     hook(name: "sdk", callback: (input: { readonly model: ModelInfo; readonly package: string; readonly options: Record<string, unknown>; sdk?: { languageModel(id: string): LanguageModelV3 } }) => Promise<void> | void, options?: { readonly providerID?: string }): Promise<Registration>;
   };
   readonly session: {
+    get(input: { readonly sessionID: string }): Promise<{ readonly permissions?: readonly PermissionRule[] }>;
     // As the host types it: only hooks whose input carries a model accept a provider scope.
     hook<Name extends keyof SessionHooks>(name: Name, callback: (input: SessionHooks[Name]) => Promise<void> | void, options?: SessionHooks[Name] extends { readonly model: unknown } ? { readonly providerID?: string } : never): Promise<Registration>;
     /** The session's stored records; the shape is parsed by `user-input.ts`, so it is not trusted here. */

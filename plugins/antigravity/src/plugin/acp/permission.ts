@@ -8,9 +8,9 @@ export type PlannedCheck = Omit<PermissionCheck, "sessionID" | "agent">;
 export interface PlanContext {
   readonly paths: PathContext;
   readonly shell: string;
-  readonly rules: (agent: string) => Promise<readonly PermissionRule[]>;
+  readonly rules: (agent: string, sessionID: string) => Promise<readonly PermissionRule[]>;
 }
-export type PermissionPlan = { kind: "checks"; checks: PlannedCheck[] } | { kind: "refused"; reason: string };
+export type PermissionPlan = { kind: "checks"; checks: PlannedCheck[] } | { kind: "refused"; reason: string; action?: "grep" | "webfetch" };
 
 function externalCheck(targets: readonly Target[]): PlannedCheck | undefined {
   const request = externalDirectoryRequest(targets);
@@ -29,14 +29,21 @@ function commandOf(input: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-export async function planPermission(request: RequestPermissionRequest, agent: string, context: PlanContext): Promise<PermissionPlan> {
+export async function planPermission(request: RequestPermissionRequest, agent: string, context: PlanContext, sessionID: string): Promise<PermissionPlan> {
   const call = request.toolCall;
   const kind = call.kind ?? "other";
   const metadata = { title: call.title, kind, rawInput: call.rawInput };
   const input = typeof call.rawInput === "object" && call.rawInput !== null ? call.rawInput as Record<string, unknown> : {};
   const paths = (call.locations ?? []).map((location) => location.path).filter(Boolean);
-  if (!paths.length && typeof input.Path === "string" && input.Path) paths.push(input.Path);
+  if (typeof input.Path === "string" && input.Path) paths.push(input.Path);
   const checks: PlannedCheck[] = [];
+
+  if (kind === "search" || kind === "fetch") {
+    const action = kind === "search" ? "grep" : "webfetch";
+    let denied = true;
+    try { denied = hasDeny(await context.rules(agent, sessionID), action); } catch { /* Fail closed on policy read failure. */ }
+    if (denied) return { kind: "refused", reason: "unknown-target", action };
+  }
 
   if (kind === "fetch") {
     const locations = (call.locations ?? []).map((location) => location.path).filter(Boolean);
@@ -51,7 +58,7 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
     const scan = command ? scanCommand(command, context.shell, working.absolute, { home: context.paths.home, ...(context.paths.rules ? { path: context.paths.rules } : {}) }) : { ok: false as const, reason: "missing-command" };
     if (!scan.ok) {
       let denied = true;
-      try { denied = hasDeny(await context.rules(agent), "shell"); } catch { /* Failed policy reads refuse opaque commands. */ }
+      try { denied = hasDeny(await context.rules(agent, sessionID), "shell"); } catch { /* Failed policy reads refuse opaque commands. */ }
       if (denied) return { kind: "refused", reason: scan.reason };
       return { kind: "checks", checks: [
         { action: "external_directory", resources: ["*"], metadata: {} },
@@ -59,19 +66,21 @@ export async function planPermission(request: RequestPermissionRequest, agent: s
       ] };
     }
     const directories = await Promise.all(scan.directories.map((value) => resolveTarget({ path: value, base: working.absolute, kind: "directory" }, context.paths)));
-    const external = externalCheck([working, ...directories]);
+    const locations = await Promise.all((call.locations ?? []).map((location) => resolveTarget({ path: location.path }, context.paths)));
+    const external = externalCheck([working, ...directories, ...locations]);
     if (external) checks.push(external);
     if (scan.commands.length) checks.push({ action: "shell", resources: scan.commands.map((item) => item.resource), save: scan.commands.map((item) => item.save), metadata });
     return { kind: "checks", checks };
   }
 
-  const targets = await Promise.all(paths.map((value) => resolveTarget({ path: value }, context.paths)));
+  const resolved = await Promise.all(paths.map((value) => resolveTarget({ path: value }, context.paths)));
+  const targets = [...new Map(resolved.map((target) => [target.absolute, target])).values()];
   const external = externalCheck(targets);
   if (external) checks.push(external);
   const fileKind = kind === "read" || kind === "edit" || kind === "delete" || kind === "move" || kind === "search";
   if (fileKind && !targets.length) checks.push({ action: "external_directory", resources: ["*"], metadata: {} });
   const action = kind === "read" ? "read" : kind === "search" ? "grep" : kind === "edit" || kind === "delete" || kind === "move" ? "edit" : "antigravity";
-  const resources = kind === "search" || !fileKind ? paths : targets.map((target) => target.resource);
+  const resources = kind === "search" ? [] : !fileKind ? paths : targets.map((target) => target.resource);
   const actionResources = resources.length ? resources : [call.title || "*"];
   checks.push({ action, resources: actionResources, save: fileKind ? ["*"] : actionResources, metadata });
   return { kind: "checks", checks };

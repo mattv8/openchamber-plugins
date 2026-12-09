@@ -366,6 +366,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
       },
     },
     session: {
+      get: async () => ({ permissions: [] }),
       hook: async <Name extends SessionHookName>(name: Name, callback: SessionHookCallback<Name>, options?: { readonly providerID?: string }) => {
         // A callback for one hook name takes that name's input; fireSession passes each hook the input of its request.
         const invoke = callback as (input: unknown) => Promise<void> | void;
