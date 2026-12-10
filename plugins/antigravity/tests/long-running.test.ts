@@ -17,7 +17,7 @@ test("crosses the threshold and retains the original observation time", () => {
   const seen = observe(observe(new Map(), sessions, 0), sessions, 59_999);
   expect(rows(seen, sessions, 59_999).rows).toEqual([]);
   expect(rows(seen, sessions, 60_000).rows).toEqual([
-    { id: "a", title: "a", subtitle: "Read · /project/file", meta: "1 min+" },
+    { id: "a", title: "a", subtitle: "Read File · /project/file", meta: "1 min+" },
   ]);
 });
 
@@ -52,7 +52,7 @@ test("hides a subagent parent only while a child is held", () => {
   ]);
   expect(rows(seen, sessions, 60_000).rows.map(row => row.id)).toEqual(["parent"]);
   expect(rows(seen, sessions, 90_000).rows).toEqual([
-    { id: "child", title: "child", subtitle: "Read · /project/file", meta: "1 min+", badge: { label: "Subagent" } },
+    { id: "child", title: "child", subtitle: "Read File · /project/file", meta: "1 min+", badge: { label: "Subagent" } },
   ]);
 });
 
@@ -82,8 +82,12 @@ test("uses manifest display names and preserves unknown tool names", () => {
   };
   const labels = [
     ...manifest.openchamber.contributes.tools.map(rule => [rule.match, rule.name]),
-    ["shell", "Shell"], ["bash", "Shell"], ["subagent", "Subagent"], ["task", "Subagent"],
-    ["read", "Read"], ["edit", "Edit"], ["grep", "Search"], ["webfetch", "Fetch"], ["mcp_custom", "mcp_custom"], ["constructor", "constructor"],
+    ["read", "Read File"], ["write", "Write File"], ["edit", "Edit File"],
+    ["patch", "Apply Patch"], ["apply_patch", "Apply Patch"], ["execute", "Script"],
+    ["shell", "Shell"], ["bash", "Shell"], ["grep", "Search Files"], ["glob", "Find Files"],
+    ["subagent", "Agent Task"], ["task", "Agent Task"], ["webfetch", "Fetch URL"],
+    ["websearch", "Web Search"], ["codesearch", "Code Search"], ["skill", "Load Skill"],
+    ["question", "Question"], ["todowrite", "Tasks"], ["mcp_custom", "mcp_custom"], ["constructor", "constructor"],
   ];
   for (const [name, label] of labels) {
     const sessions = [session("a", { tool: { name: name!, target: "file" } })];

@@ -7,8 +7,11 @@ const TOOL_LABELS: Readonly<Record<string, string>> = {
   antigravity_read: "Read", antigravity_edit: "Edit", antigravity_delete: "Delete",
   antigravity_move: "Move", antigravity_search: "Search", antigravity_execute: "Shell",
   antigravity_think: "Think", antigravity_fetch: "Fetch", antigravity_switch_mode: "Switch Mode",
-  antigravity_other: "Tool", shell: "Shell", bash: "Shell", subagent: "Subagent", task: "Subagent",
-  read: "Read", edit: "Edit", grep: "Search", webfetch: "Fetch",
+  antigravity_other: "Tool", read: "Read File", write: "Write File", edit: "Edit File",
+  patch: "Apply Patch", apply_patch: "Apply Patch", execute: "Script", shell: "Shell", bash: "Shell",
+  grep: "Search Files", glob: "Find Files", subagent: "Agent Task", task: "Agent Task",
+  webfetch: "Fetch URL", websearch: "Web Search", codesearch: "Code Search", skill: "Load Skill",
+  question: "Question", todowrite: "Tasks",
 };
 
 export type Seen = ReadonlyMap<string, { name: string; target: string | null; since: number }>;
