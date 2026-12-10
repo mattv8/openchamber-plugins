@@ -9,7 +9,7 @@ Extensions for [OpenChamber](https://openchamber.dev), the web and desktop inter
 | Plugin | What it adds | Paste into **Add extension** | Needs |
 | --- | --- | --- | --- |
 | [Git Graph](#git-graph) | A commit graph in the Work Status panel, with hover cards, changed files and a commit menu | `https://github.com/mattv8/openchamber-plugins.git#git-graph` | OpenChamber 2.1.1 or later, `git` |
-| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer | `https://github.com/mattv8/openchamber-plugins.git#antigravity` | OpenChamber 2.8.1 or later, the Antigravity CLI |
+| [Google Antigravity](#google-antigravity-preview) (preview) | Google Antigravity models in the model picker, answered by the Antigravity CLI on your computer, and a list of long-running tools in the Work Status panel | `https://github.com/mattv8/openchamber-plugins.git#antigravity` | OpenChamber 2.8.2 or later, the Antigravity CLI |
 
 ## Add a plugin
 
@@ -97,11 +97,13 @@ https://github.com/mattv8/openchamber-plugins.git#antigravity
 
 Keep `#antigravity` at the end. Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`, for a fixed copy without update checks.
 
-OpenChamber then asks you to allow it to add a plugin to OpenCode.
+OpenChamber then asks you to allow it to add a plugin to OpenCode and to read your sessions, which the Long-running tools section needs. The screenshot shows version 0.1, which asked only for the plugin.
 
 <img src=".github/screenshots/install-allow-antigravity.png" width="472" alt="Allow Google Antigravity: add a plugin to OpenCode">
 
 OpenChamber loads the plugin into the OpenCode it runs for you, without a restart.
+
+Updating from 0.1 opens the same approval for the sessions permission. Until you allow it, the extension is paused, and its models are missing from the picker.
 
 If OpenChamber connects to an OpenCode it did not start, or your environment sets `OPENCODE_CONFIG`, the plugin's page in **Settings → Extensions** offers **Add to global config** instead. That writes the plugin into your global OpenCode config. It then runs in every OpenCode on this computer, including the terminal, and stays on while the extension is off. Manage that entry in **Settings → Plugins**.
 
@@ -126,6 +128,8 @@ A few things work differently from other models:
 - The CLI only sees messages you send. Earlier messages from before you switched to Antigravity, subagent results and shell output do not reach it.
 - OpenChamber's own agent tools are not available during an Antigravity turn.
 - Session titles and compaction summaries are made without a model, so Antigravity never answers them.
+
+The **Long-running tools** section in the Work Status panel lists the project's sessions whose turn has stayed on one tool for a minute or more, such as a long command the CLI runs on its own. Select one to open the session.
 
 The [plugin's README](plugins/antigravity/README.md) covers how a turn works, permissions, where the plugin looks for `agy`, and error messages.
 
