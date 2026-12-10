@@ -15661,7 +15661,7 @@ function createOutbox(storage, options = {}) {
 }
 
 // plugins/antigravity/src/plugin/version.ts
-var PLUGIN_VERSION = "0.1.0";
+var PLUGIN_VERSION = "0.2.0";
 
 // plugins/antigravity/src/plugin/setup.ts
 var PLUGIN_ID = "openchamber.antigravity";

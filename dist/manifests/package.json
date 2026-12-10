@@ -1,18 +1,28 @@
 {
   "name": "@openchamber-plugin/antigravity",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Runs Google Antigravity models through the Antigravity CLI on this computer.",
   "type": "module",
   "openchamber": {
     "apiVersion": 1,
     "engines": {
-      "openchamber": ">=2.8.1"
+      "openchamber": ">=2.8.2"
     },
     "contributes": {
       "panel": {
         "id": "antigravity",
         "name": "Google Antigravity",
         "icon": "assets/antigravity.svg"
+      },
+      "capabilities": [
+        "sessions"
+      ],
+      "statusSection": {
+        "entry": "dist/status/long-running.html",
+        "title": "Long-running tools",
+        "height": 96,
+        "defaultExpanded": true,
+        "requiresProject": true
       },
       "opencodePlugin": "dist/plugin",
       "providerLogos": {
