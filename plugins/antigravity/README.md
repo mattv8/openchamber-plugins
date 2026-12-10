@@ -14,6 +14,8 @@ Antigravity and its mark are Google's. This extension is not affiliated with or 
 
 The extension's tests run against a scripted stand-in for the CLI inside OpenCode 2.4.3 and 2.4.5. They cover streaming, tool rows, permission prompts, interrupt, restart and resume. With the same stand-in, it installs from the ZIP into OpenChamber 2.8.2, where its models, tool rows, permission prompts and Providers card appear. With the real CLI and a signed-in account, it has run in OpenChamber 2.9.0 with OpenCode 2.4.5: choosing models and effort, replies, reads, edits and commands inside and outside the project, permission prompts, feedback on a denied command, stop and resume, and the Providers card. It has not been run on Windows.
 
+The Long-running tools section mounts in OpenChamber 2.8.2's Work Status panel with its empty state. Its rows, opening a session from a row, and the keyboard were checked only against a simulated host.
+
 ## Requirements
 
 - OpenChamber 2.8.2 or later. The plugin has been tested with OpenCode 2.4.3 and 2.4.5.
@@ -28,7 +30,7 @@ In **Settings → Extensions → Add extension**, paste this Git URL and choose 
 https://github.com/mattv8/openchamber-plugins.git#antigravity
 ```
 
-Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode and read your sessions for the Long-running tools section. OpenChamber checks that branch for updates and shows **Update available** on the extension's card. Updating from 0.1 asks once more, for the sessions permission.
+Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode and read your sessions for the Long-running tools section. OpenChamber checks that branch for updates and shows **Update available** on the extension's card. Updating from 0.1 opens the approval again for the sessions permission. Until you allow it, the extension is paused and its models are missing from the picker.
 
 Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`. A ZIP install does not update.
 

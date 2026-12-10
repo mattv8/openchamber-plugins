@@ -77,7 +77,8 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 ## Manifest
 
 - `contributes.panel` carries only the extension's identity (id, name, icon); `panel.icon` is also the Work Status section's header icon. The plugin has no page and no service process.
-- `contributes.statusSection` is the Long-running tools frame (`dist/status/long-running.html`, built from `src/status/`), and `contributes.capabilities` declares `sessions`, which the frame needs to read session records and open a session. Adding a capability makes an update ask the user again.
+- `contributes.statusSection` is the Long-running tools frame (`dist/status/long-running.html`, built from `src/status/`), and `contributes.capabilities` declares `sessions`, which the frame needs to read session records and open a session.
+- Every new capability costs an approval on update, and until the user gives it the extension is inactive: OpenChamber loads a guest's OpenCode plugin only when all its requested capabilities are granted (`isActive` in OpenChamber's `packages/web/server/lib/guests/agent-context.ts`). On an OpenCode without the built-in provider, the Antigravity models are gone until the user approves. The update opens the approval dialog itself. Add a capability only for a feature that needs it.
 - No Stop control: stopping a turn needs `contributes.service` plus `sessionControl`, and the plugin keeps no service process. A row opens the session, whose own Stop ends the turn.
 - `engines.openchamber` is `>=2.8.2`: the section's APIs (`onDirectory`, `onProjects`, `onSessions`, `openSession`, `setHeight`) were checked in SDK 2.8.2, and the host test runs 2.8.2.
 
