@@ -113,11 +113,6 @@ function watchSessions(id: string, currentGeneration: number): void {
       const readyDirectories = new Set(snapshot.coverage.filter(item => item.state === "ready").map(item => item.directory));
       if (readyDirectories.size === 0) {
         if (failed) fail("sessions", "Session subscription reported an error");
-        else if (snapshot.state === "ready") {
-          hasSnapshot = true;
-          noProject = false;
-          render();
-        }
         return;
       }
       const available = [
@@ -128,7 +123,7 @@ function watchSessions(id: string, currentGeneration: number): void {
     }
     dataProjectId = id;
     seen = observe(seen, sessions, Date.now());
-    hasSnapshot = snapshot.state === "ready" || snapshot.coverage.some(item => item.state === "ready");
+    hasSnapshot = complete || sessions.length > 0;
     noProject = false;
     if (failed) {
       console.warn("Session subscription reported an error");
