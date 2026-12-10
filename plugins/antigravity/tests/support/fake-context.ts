@@ -1,4 +1,4 @@
-import type { ConnectionInfo, ConnectionStatus, IntegrationEditor, Message, ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration } from "../../src/plugin/host.js";
+import type { ConnectionInfo, ConnectionStatus, IntegrationEditor, Message, ModelInfo, PluginContext, ProviderEditor, ProviderInfo, Registration, ToolEditor } from "../../src/plugin/host.js";
 import { PROVIDER_ID } from "../../src/plugin/catalog.js";
 
 type StorageValue = Parameters<PluginContext["storage"]["set"]>[1];
@@ -65,6 +65,7 @@ export interface FakeContext {
   failOffers(fail: boolean): void;
   /** Runs the provider transform as the host does when it builds its catalog, after setup; returns the records it added. */
   runTransform(foreignRecord?: boolean): ProviderAdd[];
+  runToolTransform(editor: ToolEditor): void;
   fireAiSdk(input: AiSdkInput): Promise<AiSdkInput>;
   fireSession<Name extends SessionHookName>(name: Name, input: SessionHookInput<Name>): Promise<SessionHookInput<Name>>;
   emitEvent(event: EventInput): void;
@@ -309,6 +310,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
   const sessionHandlers = new Map<string, SessionHandler[]>();
   const storedRecords = new Map<string, unknown>();
   let transformCallback: TransformCallback | undefined;
+  let toolCallback: ((editor: ToolEditor) => void) | undefined;
   let aiSdkCallback: AiSdkCallback | undefined;
   let reloads = 0;
   let lastReloadOffers: ProviderAdd[] = [];
@@ -343,6 +345,11 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
       ? { directory: options.directory, project: { directory: options.directory } }
       : { directory: options.directory, project: { directory: options.directory }, workspaceID: options.workspaceID },
     agent: { get: async () => ({ data: { permissions: [] } }) },
+    tool: { transform: async (callback) => {
+      const registration = register("tool");
+      toolCallback = callback;
+      return { dispose: async () => { toolCallback = undefined; await registration.dispose(); } };
+    } },
     ...(options.withoutIntegration ? {} : { integration: integration.api }),
     provider: {
       transform: async (callback: TransformCallback) => {
@@ -429,6 +436,7 @@ export function createFakeContext(options: FakeContextOptions): FakeContext {
       lastOffer = added.find((offer) => offer.info.id === PROVIDER_ID);
       return added;
     },
+    runToolTransform(editor) { toolCallback?.(editor); },
     async fireAiSdk(input) {
       if (!aiSdkCallback) throw new Error("The plugin did not register the aisdk hook");
       await aiSdkCallback(input);

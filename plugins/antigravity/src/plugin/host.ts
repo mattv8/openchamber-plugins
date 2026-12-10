@@ -33,6 +33,10 @@ export interface ProviderEditor {
   readonly models: { set(providerID: string, models: readonly ModelInfo[]): void };
 }
 
+export interface ToolEditor {
+  update(id: string, update: (tool: { execute(input: unknown, context: { readonly bridged?: boolean; readonly signal?: AbortSignal }): Promise<unknown> }) => void): void;
+}
+
 type ModelRef = { readonly id: string; readonly providerID: string };
 export type Message = { readonly id?: string; readonly role: "system" | "user" | "assistant" | "tool"; readonly content: readonly { readonly type: string; readonly text?: string; readonly id?: string; readonly name?: string; readonly input?: unknown; readonly providerExecuted?: boolean; readonly result?: unknown; readonly cache?: unknown }[]; readonly metadata?: Record<string, unknown> };
 type SessionRequest = {
@@ -88,6 +92,7 @@ export interface IntegrationEditor {
 export interface PluginContext {
   readonly location: { readonly directory: string; readonly project: { readonly directory: string }; readonly workspaceID?: string };
   readonly agent: { get(input: { agentID: string; location: { directory: string } }): Promise<{ data: { permissions: readonly PermissionRule[] } }> };
+  readonly tool: { transform(callback: (editor: ToolEditor) => void): Promise<Registration> };
   readonly provider: {
     transform(callback: (editor: ProviderEditor) => void): Promise<Registration>;
     reload(): Promise<void>;
