@@ -72,11 +72,21 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - Each plugin instance clears the `needs_auth` it reported. Evidence of sign-in in one instance asks every live instance to clear its own.
 - A rejected `needs_auth` clear is retried a few times with growing delays, and a newer sign-in failure cancels the retry.
 - One limit is accepted. Writing `true` is retried, but if every write fails, the user removes the account and OpenCode restarts, the plugin connects once more.
+- OpenCode's built-in Antigravity provider (opencode#68406, flag `antigravity`) registers `antigravity` with an empty package before plugin transforms run, so `offerProvider` registers nothing and every `owned`-gated hook stays off. The extension stays enabled next to it for the logo and the Long-running tools section. Checked in an isolated OpenCode 2.5.0 build of that branch with the plugin loaded from `dist/plugin`: the provider list held only the built-in provider and its models, the plugin was active, and it registered no provider, integration or CLI process. Keep the `editor.get` check first in `offerProvider`, because that check is what makes this work.
 
 ## Manifest
 
-- `contributes.panel` carries only the extension's identity (id, name, icon). The plugin has no page and no service process.
-- `engines.openchamber` is `>=2.8.1`. The host test covers 2.8.2.
+- `contributes.panel` carries only the extension's identity (id, name, icon); `panel.icon` is also the Work Status section's header icon. The plugin has no page and no service process.
+- `contributes.statusSection` is the Long-running tools frame (`dist/status/long-running.html`, built from `src/status/`), and `contributes.capabilities` declares `sessions`, which the frame needs to read session records and open a session. Adding a capability makes an update ask the user again.
+- No Stop control: stopping a turn needs `contributes.service` plus `sessionControl`, and the plugin keeps no service process. A row opens the session, whose own Stop ends the turn.
+- `engines.openchamber` is `>=2.8.2`: the section's APIs (`onDirectory`, `onProjects`, `onSessions`, `openSession`, `setHeight`) were checked in SDK 2.8.2, and the host test runs 2.8.2.
+
+## Long-running tools
+
+- A session counts while `activity` is `running` and the same `{name, target}` has been its `tool` for 60 s (`src/status/long-running.ts`). Waiting for a permission or a question, retrying, idle and archived sessions don't, because OpenChamber already prompts for the first two.
+- SDK 2.8.2 has no tool start time and no finished flag: `tool` is the newest unfinished call, else the last one that ended in the turn. So time counts from when the frame first saw the tool (`4 min+`), collapsing the section restarts it, and a long think after a tool shows under that tool. The target is the host's own short form (relative to the session directory, else the file name); the frame shows it as given and never sees a command's text.
+- A child session (`parentId`) shows with a `Subagent` badge. A session whose tool is `subagent` is hidden while one of its children is long-running, so in a chain of subagent waits only the deepest long-running session shows, and one wait appears once.
+- At most 8 rows, longest first, then a line counting the rest. The frame checks every 5 s and repaints only when the visible rows change, so a screen reader doesn't hear the list rebuilt every tick.
 
 ## What the real CLI sends
 
