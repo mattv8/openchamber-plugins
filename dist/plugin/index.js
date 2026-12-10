@@ -13988,6 +13988,36 @@ function createSessionLayer(options, timing = {}) {
   };
 }
 
+// plugins/antigravity/src/plugin/bridged-pages.ts
+var MESSAGE = "Nothing was shown: pages cannot wait for an answer through this MCP server, because Antigravity ends a tool call after 3 minutes, before most people answer. Call openchamber_render again with the same page and answerLater: true instead of awaitAnswer. The page then stays open until the user answers, and their answer reaches you as a new message in this session. Use answerLater for every page you show through this server.";
+function isObject2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function asksToWait(input) {
+  if (!isObject2(input))
+    return false;
+  const parameters = isObject2(input.parameters) ? input.parameters : {};
+  const { awaitAnswer } = { ...input, ...parameters };
+  return awaitAnswer === true || awaitAnswer === "true";
+}
+function protectBridgedPages(editor) {
+  editor.update("openchamber_render", (tool) => {
+    const execute = tool.execute;
+    tool.execute = (input, context) => {
+      if (context.bridged !== true || !asksToWait(input))
+        return execute(input, context).catch((error) => {
+          if (context.signal?.aborted)
+            throw context.signal.reason ?? error;
+          throw error;
+        });
+      return Promise.resolve({
+        content: JSON.stringify({ schemaVersion: 1, ok: false, action: "render.page", error: { message: MESSAGE, kind: "usage" } }),
+        metadata: { openchamber: { schemaVersion: 1, action: "render.page", ok: false } }
+      });
+    };
+  });
+}
+
 // plugins/antigravity/src/plugin/catalog.ts
 var PROVIDER_ID = "antigravity";
 var PROVIDER_NAME = "Google Antigravity";
@@ -15960,6 +15990,7 @@ async function setup(ctx, runtime) {
   try {
     registrations = await registerInOrder([
       () => connection.register(),
+      () => ctx.tool.transform(protectBridgedPages),
       () => ctx.provider.transform((editor) => {
         const wasOwned = state.owned;
         try {
