@@ -84,6 +84,27 @@ export const assertAntigravityImports = (source: string): void => {
   }
 };
 
+export const assertAntigravityBrowserBundle = (source: string): void => {
+  if (/sourceMappingURL\s*=/.test(source)) throw new Error('Browser bundle contains a source map reference');
+  const file = ts.createSourceFile('status.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const visit = (node: ts.Node): void => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier) && node.moduleSpecifier.text.startsWith('node:')) {
+      throw new Error('Browser bundle imports a Node module');
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(callee) && callee.text === 'require') ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'require') ||
+        (ts.isElementAccessExpression(callee) && ts.isStringLiteralLike(callee.argumentExpression) && callee.argumentExpression.text === 'require')) {
+        throw new Error('Browser bundle contains a module load');
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+};
+
 const validateFiles = async (directory: string): Promise<void> => {
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = resolve(directory, entry.name);
@@ -107,6 +128,7 @@ export const validateAntigravityTree = async (root: string): Promise<void> => {
   const size = (await stat(resolve(root, 'assets/antigravity.svg'))).size;
   if (!size || size > logoLimit) throw new Error('Invalid provider logo size');
   assertAntigravityImports(await Bun.file(resolve(root, 'dist/plugin/index.js')).text());
+  assertAntigravityBrowserBundle(await Bun.file(resolve(root, 'dist/status/main.js')).text());
   await validateFiles(root);
 };
 
@@ -125,6 +147,8 @@ export async function buildAntigravity(): Promise<void> {
     naming: 'main.js', format: 'iife', target: 'browser', minify: true, splitting: false, sourcemap: 'none',
   });
   if (!status.success) throw new Error(`Antigravity status bundling failed: ${status.logs.join('\n')}`);
+  assertAntigravityBrowserBundle(await Bun.file(resolve(output, 'status/main.js')).text());
+  await validateFiles(resolve(output, 'status'));
   await cp(resolve(plugin, 'status/long-running.html'), resolve(output, 'status/long-running.html'));
   const manifest = antigravityManifest();
   await assertAntigravityManifest(manifest);

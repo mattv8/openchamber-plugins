@@ -2,9 +2,21 @@ import type { GuestSessionRecord } from "@openchamber/sdk";
 
 export const LONG_RUNNING_AFTER_MS = 60_000;
 export const MAX_ROWS = 8;
+const UNTITLED = "Untitled session";
+const TOOL_LABELS: Readonly<Record<string, string>> = {
+  antigravity_read: "Read", antigravity_edit: "Edit", antigravity_delete: "Delete",
+  antigravity_move: "Move", antigravity_search: "Search", antigravity_execute: "Shell",
+  antigravity_think: "Think", antigravity_fetch: "Fetch", antigravity_switch_mode: "Switch Mode",
+  antigravity_other: "Tool", shell: "Shell", bash: "Shell", subagent: "Subagent", task: "Subagent",
+  read: "Read", edit: "Edit", grep: "Search", webfetch: "Fetch",
+};
 
 export type Seen = ReadonlyMap<string, { name: string; target: string | null; since: number }>;
 export type Row = { id: string; title: string; subtitle: string; meta: string; badge?: { label: string } };
+
+function toolLabel(name: string): string {
+  return Object.hasOwn(TOOL_LABELS, name) ? TOOL_LABELS[name]! : name;
+}
 
 export function observe(seen: Seen, sessions: GuestSessionRecord[], now: number): Seen {
   const next = new Map<string, { name: string; target: string | null; since: number }>();
@@ -35,17 +47,27 @@ export function rows(seen: Seen, sessions: GuestSessionRecord[], now: number): {
       now - observation.since < LONG_RUNNING_AFTER_MS) return [];
     return [{ session, observation }];
   });
-  const parentsWithHeldChildren = new Set(held.flatMap(({ session }) => session.parentId ? [session.parentId] : []));
+  const parentById = new Map(sessions.map(session => [session.id, session.parentId]));
+  const ancestors = new Set<string>();
+  for (const { session } of held) {
+    const visited = new Set([session.id]);
+    let parent = session.parentId;
+    while (parent && !visited.has(parent)) {
+      visited.add(parent);
+      ancestors.add(parent);
+      parent = parentById.get(parent) ?? null;
+    }
+  }
   const visible = held
-    .filter(({ session, observation }) => observation.name !== "subagent" || !parentsWithHeldChildren.has(session.id))
+    .filter(({ session, observation }) => !["subagent", "task"].includes(observation.name) || !ancestors.has(session.id))
     .sort((a, b) => a.observation.since - b.observation.since ||
-      (a.session.title || "Untitled session").localeCompare(b.session.title || "Untitled session") ||
+      (a.session.title || UNTITLED).localeCompare(b.session.title || UNTITLED) ||
       a.session.id.localeCompare(b.session.id));
   return {
     rows: visible.slice(0, MAX_ROWS).map(({ session, observation }) => ({
       id: session.id,
-      title: session.title || "Untitled session",
-      subtitle: observation.target ? `${observation.name} · ${observation.target}` : observation.name,
+      title: session.title || UNTITLED,
+      subtitle: observation.target ? `${toolLabel(observation.name)} · ${observation.target}` : toolLabel(observation.name),
       meta: elapsed(now - observation.since),
       ...(session.parentId ? { badge: { label: "Subagent" } } : {}),
     })),

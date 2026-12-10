@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { antigravityManifest, assertAntigravityImports, assertAntigravityManifest, validateAntigravityTree } from './antigravity.js';
+import { antigravityManifest, assertAntigravityBrowserBundle, assertAntigravityImports, assertAntigravityManifest, validateAntigravityTree } from './antigravity.js';
 
 test('the release manifest declares the provider contributions', async () => {
   const manifest = antigravityManifest();
@@ -83,6 +83,14 @@ test('the plugin bundle imports only node builtins', () => {
   expect(() => assertAntigravityImports('import y from "zod"')).toThrow();
 });
 
+test('the browser bundle rejects module loads and source maps', () => {
+  for (const source of [
+    'import fs from "node:fs"', 'require("fs")', 'module.require("fs")',
+    'import("fs")', 'import /* comment */ ("fs")', '//# sourceMappingURL=main.js.map',
+  ]) expect(() => assertAntigravityBrowserBundle(source)).toThrow();
+  expect(() => assertAntigravityBrowserBundle('const text = "require( is text";')).not.toThrow();
+});
+
 test('importing the tooling module does not load the plugin SDK', async () => {
   const root = await mkdtemp(resolve(tmpdir(), 'antigravity-module-'));
   try {
@@ -115,6 +123,29 @@ test('release validation rejects a missing plugin entry', async () => {
     await mkdir(resolve(root, 'dist/status'), { recursive: true });
     await writeFile(resolve(root, 'dist/status/long-running.html'), '');
     await expect(validateAntigravityTree(root)).rejects.toThrow('dist/status/main.js');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('release validation rejects unsafe status scripts and maps', async () => {
+  const root = await mkdtemp(resolve(tmpdir(), 'antigravity-browser-'));
+  try {
+    const manifest = JSON.stringify(antigravityManifest());
+    for (const directory of ['dist/manifests', 'dist/plugin', 'dist/status', 'assets']) {
+      await mkdir(resolve(root, directory), { recursive: true });
+    }
+    for (const [file, text] of Object.entries({
+      'package.json': manifest, 'dist/manifests/package.json': manifest,
+      'README.md': '', 'LICENSE': '', 'THIRD_PARTY_NOTICES.md': '',
+      'dist/plugin/index.js': '', 'dist/plugin/package.json': '{ "type": "module" }\n',
+      'dist/status/long-running.html': '', 'dist/status/main.js': 'require("node:fs")',
+      'assets/antigravity.svg': '<svg/>',
+    })) await writeFile(resolve(root, file), text);
+    await expect(validateAntigravityTree(root)).rejects.toThrow('Browser bundle');
+    await writeFile(resolve(root, 'dist/status/main.js'), '');
+    await writeFile(resolve(root, 'dist/status/main.js.map'), '');
+    await expect(validateAntigravityTree(root)).rejects.toThrow('Forbidden release asset');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
