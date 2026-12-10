@@ -1,6 +1,7 @@
 import { resolveBinary } from "./acp/binary.js";
 import { startAgent } from "./acp/client.js";
 import { createSessionLayer } from "./acp/session.js";
+import { protectBridgedPages } from "./bridged-pages.js";
 import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
 import { createConversationStore } from "./conversation-store.js";
 import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
@@ -355,6 +356,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
   try {
     registrations = await registerInOrder([
       () => connection.register(),
+      () => ctx.tool.transform(protectBridgedPages),
       () => ctx.provider.transform((editor) => {
         const wasOwned = state.owned;
         try {

@@ -806,20 +806,30 @@ test("deleting a session closes its agent conversation and forgets it", async ()
   expect(closes.map((record) => record.params.sessionId)).toEqual([prompt?.params.sessionId]);
 });
 
+test("registers the page transform regardless of provider ownership", async () => {
+  for (const foreignProvider of [false, true]) {
+    const { fake } = await start({ foreignProvider });
+    expect(fake.registrations).toContain("tool");
+    const tool: { execute(input: unknown, context: { bridged?: boolean }): Promise<unknown> } = { execute: async () => "original" };
+    fake.runToolTransform({ update: (_id, update) => update(tool) });
+    expect(await tool.execute({ awaitAnswer: true }, { bridged: true })).toMatchObject({ metadata: { openchamber: { ok: false } } });
+  }
+});
+
 test("cleanup disposes every registration once and is safe to call twice", async () => {
   const { fake, cleanup } = await start({ cache: CACHE });
-  expect(fake.registrations).toHaveLength(14);
+  expect(fake.registrations).toHaveLength(15);
   await cleanup?.();
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
   await cleanup?.();
-  expect(fake.disposed).toHaveLength(14);
+  expect(fake.disposed).toHaveLength(15);
 });
 
 test("a registration that fails during setup disposes the earlier ones and rejects setup", async () => {
   const fake = createFakeContext({ directory: dir, rejectRegistration: "session:retry" });
   const plugin = createPlugin(runtimeFor({}, join(dir, "agent.log"), join(dir, "sessions.json"), []));
   await expect(plugin.setup(fake.context)).rejects.toThrow("The session:retry registration failed");
-  expect(fake.registrations).toHaveLength(13);
+  expect(fake.registrations).toHaveLength(14);
   expect([...fake.disposed].sort()).toEqual([...fake.registrations].sort());
 });
 
