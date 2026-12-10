@@ -2,9 +2,21 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { controlledPath, hasExecutableAgy } from './antigravity.js';
+import { antigravityScenario, controlledPath, hasExecutableAgy } from './antigravity.js';
 
 const onlyRealFolder = (folder: string): boolean => folder === '/real';
+
+test('accepts only the expected status entry and capabilities on the installed guest', () => {
+  const guest = { id: 'antigravity', statusEntry: 'dist/status/long-running.html', capabilities: { requested: ['sessions', 'opencodePlugin'] } };
+  expect(() => antigravityScenario.assertInstalled(guest)).not.toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, capabilities: { requested: ['opencodePlugin', 'sessions'] } })).not.toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, id: 'other' })).toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, statusEntry: 'wrong.html' })).toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, entry: 'panel.html' })).toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, pageEntry: 'page.html' })).toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, capabilities: { requested: ['opencodePlugin'] } })).toThrow();
+  expect(() => antigravityScenario.assertInstalled({ ...guest, capabilities: { requested: ['sessions', 'opencodePlugin', 'network'] } })).toThrow();
+});
 
 test('drops inherited folders that hold an agy and keeps the remaining order', () => {
   const path = controlledPath(['/usr/bin', '/real', '/opt/bin'].join(delimiter), '/stand-in', onlyRealFolder, '/bun');

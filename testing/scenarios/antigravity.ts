@@ -152,8 +152,9 @@ export const antigravityScenario: HostScenario = {
     return fixture;
   },
   assertInstalled(guest) {
-    if (guest.id !== 'antigravity' || guest.entry || guest.pageEntry || guest.statusEntry) throw new Error('Antigravity must not contribute panel, page, or status entries.');
-    if (JSON.stringify(guest.capabilities?.requested) !== JSON.stringify(['opencodePlugin'])) throw new Error(`Unexpected Antigravity capabilities: ${JSON.stringify(guest.capabilities?.requested)}`);
+    if (guest.id !== 'antigravity' || guest.entry || guest.pageEntry || guest.statusEntry !== 'dist/status/long-running.html') throw new Error('Antigravity must contribute only the long-running tools status entry.');
+    const requested = guest.capabilities?.requested ?? [];
+    if (requested.length !== 2 || !requested.includes('opencodePlugin') || !requested.includes('sessions')) throw new Error(`Unexpected Antigravity capabilities: ${JSON.stringify(requested)}`);
   },
   async verify({ page, evidenceRoot, root, fixture }) {
     const failures: string[] = [];
@@ -161,6 +162,31 @@ export const antigravityScenario: HostScenario = {
     const check = async (name: string, action: () => Promise<void>) => {
       try { await action(); } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
     };
+    await check('long-running tools status section', async () => {
+      const workStatusToggle = page.getByRole('button', { name: 'Toggle work-status panel' });
+      const wasOpen = await workStatusToggle.getAttribute('aria-pressed') === 'true';
+      try {
+        if (!wasOpen) await workStatusToggle.click({ timeout: 30_000 });
+        const workStatus = page.getByRole('complementary', { name: 'Work status' });
+        const toggle = workStatus.getByRole('button', { name: 'Long-running tools', exact: true });
+        const section = toggle.locator('xpath=ancestor::section');
+        await section.waitFor({ state: 'visible', timeout: 30_000 });
+        if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
+        const iframe = section.locator('iframe');
+        await section.frameLocator('iframe').getByText('No long-running tools', { exact: true }).waitFor({ state: 'visible', timeout: 30_000 });
+        let previous = 0;
+        let settled = false;
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          const height = (await iframe.boundingBox())?.height ?? 0;
+          if (height === previous && height >= 24 && height <= 480) { settled = true; break; }
+          previous = height;
+          await page.waitForTimeout(250);
+        }
+        if (!settled) throw new Error(`Long-running tools frame height did not settle within 24–480 px: ${previous}`);
+      } finally {
+        if (!wasOpen) await workStatusToggle.click({ timeout: 30_000 }).catch(() => {});
+      }
+    });
     let modelSelected = false;
     await check('model discovery and selection', async () => {
       await page.locator('main').getByRole('button', { name: /Big Pickle|Antigravity|Gemini|Claude|Orchestrator/ }).first().click({ timeout: 60_000 });
