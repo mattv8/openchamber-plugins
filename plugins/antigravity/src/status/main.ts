@@ -1,5 +1,5 @@
 import { connectHost, type GuestProject, type GuestSessionRecord } from "@openchamber/sdk";
-import { applyHostReady, mountBanner, mountEmpty, mountList, mountSpinner, mountText, type BannerHandle, type EmptyHandle, type ListHandle, type SpinnerHandle, type TextHandle } from "@openchamber/sdk/ui";
+import { applyHostReady, mountBanner, mountList, mountSpinner, mountText, type BannerHandle, type ListHandle, type SpinnerHandle, type TextHandle } from "@openchamber/sdk/ui";
 import { observe, rows, sameRows, type Row, type Seen } from "./long-running.js";
 
 const root = document.getElementById("long-running-root");
@@ -21,7 +21,8 @@ let sessions: GuestSessionRecord[] = [];
 let seen: Seen = new Map();
 let hasSnapshot = false;
 let noProject = false;
-let error = false;
+let projectsError = false;
+let sessionsError = false;
 let generation = 0;
 let sessionGeneration = 0;
 let projectGeneration = 0;
@@ -29,14 +30,14 @@ let stopDirectory: (() => void) | undefined;
 let stopProjects: (() => void) | undefined;
 let stopSessions: (() => void) | undefined;
 let banner: BannerHandle | undefined;
-let content: SpinnerHandle | EmptyHandle | ListHandle | undefined;
+let content: { kind: "rows"; handle: ListHandle } | { kind: "line"; handle: SpinnerHandle | TextHandle } | undefined;
 let contentKind: "loading" | "no-project" | "empty" | "rows" | "none" = "none";
-let list: ListHandle | undefined;
 let displayedRows: Row[] = [];
 let overflow: TextHandle | undefined;
 let displayedHidden = 0;
 
 function render(): void {
+  const error = projectsError || sessionsError;
   if (error && !banner) {
     banner = mountBanner(bannerRoot, { tone: "error", title: "Could not load sessions", action: { label: "Try again", onClick: subscribe } });
   } else if (!error && banner) {
@@ -46,27 +47,24 @@ function render(): void {
   const result = rows(seen, sessions, Date.now());
   const kind = result.rows.length ? "rows" : error ? "none" : noProject ? "no-project" : hasSnapshot ? "empty" : "loading";
   if (kind !== contentKind) {
-    content?.dispose();
+    content?.handle.dispose();
     content = undefined;
-    list = undefined;
     contentKind = kind;
-    if (kind === "loading") content = mountSpinner(contentRoot, { size: "sm", label: "Loading sessions" });
-    if (kind === "no-project") content = mountEmpty(contentRoot, { title: "No project for this folder" });
-    if (kind === "empty") content = mountEmpty(contentRoot, {
-      title: "No long-running tools",
-      body: "Sessions appear here once a turn stays on one tool for 1 minute. Time counts from when this section first saw it.",
-    });
+    contentRoot.classList.toggle("long-running-line", kind !== "rows");
+    if (kind === "loading") content = { kind: "line", handle: mountSpinner(contentRoot, { size: "sm", label: "Loading sessions" }) };
+    if (kind === "no-project") content = { kind: "line", handle: mountText(contentRoot, { text: "No project for this folder" }) };
+    if (kind === "empty") content = { kind: "line", handle: mountText(contentRoot, { text: "No long-running tools" }) };
     if (kind === "rows") {
-      list = mountList(contentRoot, {
+      const list = mountList(contentRoot, {
         items: result.rows,
         ariaLabel: "Long-running tools. Times are counted from when this section first saw each tool. Select a session to open it.",
         onSelect: id => { void host.openSession(id).catch(console.warn); },
       });
-      content = list;
+      content = { kind: "rows", handle: list };
       displayedRows = result.rows;
     }
-  } else if (list && !sameRows(displayedRows, result.rows)) {
-    list.update({ items: result.rows });
+  } else if (content?.kind === "rows" && !sameRows(displayedRows, result.rows)) {
+    content.handle.update({ items: result.rows });
     displayedRows = result.rows;
   }
   if (result.hidden !== displayedHidden) {
@@ -75,16 +73,22 @@ function render(): void {
     displayedHidden = result.hidden;
     if (result.hidden) {
       overflow = mountText(overflowRoot, { text: `${result.hidden} more not shown` });
-      const text = overflowRoot.firstElementChild;
-      if (text instanceof HTMLElement) text.style.color = "var(--surface-muted-foreground, var(--oc-muted))";
     }
   }
 }
 
-function fail(reason: unknown): void {
+function fail(source: "projects" | "sessions", reason: unknown): void {
   console.warn(reason);
-  error = true;
+  if (source === "projects") projectsError = true;
+  else sessionsError = true;
   render();
+}
+
+function resetData(): void {
+  sessions = [];
+  seen = new Map();
+  dataProjectId = null;
+  hasSnapshot = false;
 }
 
 function selectProject(projects: GuestProject[], currentDirectory: string): GuestProject | undefined {
@@ -108,7 +112,12 @@ function watchSessions(id: string, currentGeneration: number): void {
     } else {
       const readyDirectories = new Set(snapshot.coverage.filter(item => item.state === "ready").map(item => item.directory));
       if (readyDirectories.size === 0) {
-        if (failed) fail("Session subscription reported an error");
+        if (failed) fail("sessions", "Session subscription reported an error");
+        else if (snapshot.state === "ready") {
+          hasSnapshot = true;
+          noProject = false;
+          render();
+        }
         return;
       }
       const available = [
@@ -119,18 +128,55 @@ function watchSessions(id: string, currentGeneration: number): void {
     }
     dataProjectId = id;
     seen = observe(seen, sessions, Date.now());
-    hasSnapshot = true;
+    hasSnapshot = snapshot.state === "ready" || snapshot.coverage.some(item => item.state === "ready");
     noProject = false;
     if (failed) {
       console.warn("Session subscription reported an error");
-      error = true;
-    } else if (complete) error = false;
+      sessionsError = true;
+    } else if (complete) sessionsError = false;
     render();
   }).then(stop => {
     if (currentGeneration !== generation || currentSessionGeneration !== sessionGeneration) stop();
     else stopSessions = stop;
   }).catch(reason => {
-    if (currentGeneration === generation && currentSessionGeneration === sessionGeneration) fail(reason);
+    if (currentGeneration === generation && currentSessionGeneration === sessionGeneration) fail("sessions", reason);
+  });
+}
+
+function watchProjects(nextDirectory: string, currentGeneration: number, currentProjectGeneration: number): void {
+  void host.onProjects(snapshot => {
+    if (currentGeneration !== generation || currentProjectGeneration !== projectGeneration) return;
+    if (snapshot.state === "error") {
+      fail("projects", "Project subscription reported an error");
+      return;
+    }
+    if (snapshot.state !== "ready") return;
+    projectsError = false;
+    const project = selectProject(snapshot.projects, nextDirectory);
+    if (!project) {
+      stopSessions?.();
+      stopSessions = undefined;
+      ++sessionGeneration;
+      projectId = null;
+      resetData();
+      noProject = true;
+      sessionsError = false;
+      render();
+    } else if (project.id !== projectId) {
+      if (dataProjectId !== null && dataProjectId !== project.id) {
+        resetData();
+        sessionsError = false;
+      }
+      projectId = project.id;
+      noProject = false;
+      watchSessions(project.id, currentGeneration);
+      render();
+    } else render();
+  }).then(stop => {
+    if (currentGeneration !== generation || currentProjectGeneration !== projectGeneration) stop();
+    else stopProjects = stop;
+  }).catch(reason => {
+    if (currentGeneration === generation && currentProjectGeneration === projectGeneration) fail("projects", reason);
   });
 }
 
@@ -148,12 +194,10 @@ function subscribe(): void {
     if (currentGeneration !== generation || nextDirectory === watchingDirectory) return;
     watchingDirectory = nextDirectory;
     if (directory !== nextDirectory) {
-      sessions = [];
-      seen = new Map();
-      dataProjectId = null;
-      hasSnapshot = false;
+      resetData();
       noProject = false;
-      error = false;
+      projectsError = false;
+      sessionsError = false;
       render();
     }
     directory = nextDirectory;
@@ -165,64 +209,25 @@ function subscribe(): void {
     ++sessionGeneration;
     projectId = null;
     if (!nextDirectory) {
-      sessions = [];
-      seen = new Map();
-      dataProjectId = null;
-      hasSnapshot = false;
+      resetData();
       noProject = true;
-      error = false;
+      projectsError = false;
+      sessionsError = false;
       render();
       return;
     }
-    void host.onProjects(snapshot => {
-      if (currentGeneration !== generation || currentProjectGeneration !== projectGeneration) return;
-      if (snapshot.state === "error") {
-        fail("Project subscription reported an error");
-        return;
-      }
-      if (snapshot.state !== "ready") return;
-      const project = selectProject(snapshot.projects, nextDirectory);
-      if (!project) {
-        stopSessions?.();
-        stopSessions = undefined;
-        ++sessionGeneration;
-        projectId = null;
-        sessions = [];
-        seen = new Map();
-        dataProjectId = null;
-        hasSnapshot = false;
-        noProject = true;
-        error = false;
-        render();
-      } else if (project.id !== projectId) {
-        if (dataProjectId !== null && dataProjectId !== project.id) {
-          sessions = [];
-          seen = new Map();
-          dataProjectId = null;
-          hasSnapshot = false;
-        }
-        projectId = project.id;
-        noProject = false;
-        watchSessions(project.id, currentGeneration);
-        render();
-      }
-    }).then(stop => {
-      if (currentGeneration !== generation || currentProjectGeneration !== projectGeneration) stop();
-      else stopProjects = stop;
-    }).catch(reason => {
-      if (currentGeneration === generation && currentProjectGeneration === projectGeneration) fail(reason);
-    });
+    watchProjects(nextDirectory, currentGeneration, currentProjectGeneration);
   });
 }
 
 host.onReady(context => applyHostReady(context, document.documentElement));
+let lastHeight = 0;
 const resize = new ResizeObserver(() => {
   const height = Math.max(24, Math.min(480, Math.ceil(root.scrollHeight)));
   if (height === lastHeight) return;
   lastHeight = height;
   void host.setHeight(height).catch(console.warn);
 });
-let lastHeight = 0;
 resize.observe(root);
 render();
 subscribe();

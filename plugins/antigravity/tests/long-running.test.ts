@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { GuestSessionRecord } from "@openchamber/sdk";
 import { elapsed, observe, rows, sameRows, type Row, type Seen } from "../src/status/long-running.js";
 
@@ -16,7 +17,7 @@ test("crosses the threshold and retains the original observation time", () => {
   const seen = observe(observe(new Map(), sessions, 0), sessions, 59_999);
   expect(rows(seen, sessions, 59_999).rows).toEqual([]);
   expect(rows(seen, sessions, 60_000).rows).toEqual([
-    { id: "a", title: "a", subtitle: "read · /project/file", meta: "1 min+" },
+    { id: "a", title: "a", subtitle: "Read · /project/file", meta: "1 min+" },
   ]);
 });
 
@@ -51,8 +52,43 @@ test("hides a subagent parent only while a child is held", () => {
   ]);
   expect(rows(seen, sessions, 60_000).rows.map(row => row.id)).toEqual(["parent"]);
   expect(rows(seen, sessions, 90_000).rows).toEqual([
-    { id: "child", title: "child", subtitle: "read · /project/file", meta: "1 min+", badge: { label: "Subagent" } },
+    { id: "child", title: "child", subtitle: "Read · /project/file", meta: "1 min+", badge: { label: "Subagent" } },
   ]);
+});
+
+test("hides subagent and task ancestors across an unheld intermediate session", () => {
+  for (const name of ["subagent", "task"]) {
+    const sessions = [
+      session("top", { tool: { name, target: null } }),
+      session("middle", { parentId: "top" }),
+      session("child", { parentId: "middle" }),
+    ];
+    const seen = observe(observe(new Map(), [sessions[0]!, sessions[2]!], 0), sessions, 30_000);
+    expect(rows(seen, sessions, 60_000).rows.map(row => row.id)).toEqual(["child"]);
+  }
+});
+
+test("keeps non-subagent ancestors and terminates on cycles", () => {
+  const sessions = [
+    session("parent", { parentId: "child", tool: { name: "shell", target: null } }),
+    session("child", { parentId: "parent" }),
+  ];
+  expect(rows(observe(new Map(), sessions, 0), sessions, 60_000).rows.map(row => row.id)).toEqual(["child", "parent"]);
+});
+
+test("uses manifest display names and preserves unknown tool names", () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    openchamber: { contributes: { tools: { match: string; name: string }[] } };
+  };
+  const labels = [
+    ...manifest.openchamber.contributes.tools.map(rule => [rule.match, rule.name]),
+    ["shell", "Shell"], ["bash", "Shell"], ["subagent", "Subagent"], ["task", "Subagent"],
+    ["read", "Read"], ["edit", "Edit"], ["grep", "Search"], ["webfetch", "Fetch"], ["mcp_custom", "mcp_custom"], ["constructor", "constructor"],
+  ];
+  for (const [name, label] of labels) {
+    const sessions = [session("a", { tool: { name: name!, target: "file" } })];
+    expect(rows(observe(new Map(), sessions, 0), sessions, 60_000).rows[0]?.subtitle).toBe(`${label} · file`);
+  }
 });
 
 test("sorts by elapsed, title and id, then caps rows and counts overflow", () => {
