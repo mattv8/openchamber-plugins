@@ -10,7 +10,7 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - Only messages the user submitted reach the CLI. Titles and compaction summaries are answered locally without a model (`side-requests.ts`), because answering them through the CLI would make it a raw model proxy.
 - Feedback the user types when rejecting a permission request is the one other text that reaches the CLI: word for word, as the next prompt of the same turn (`acp/session.ts`). Its only source is `Permission.CorrectedError` behind `Tool.Error`; a deny rule's reason (`Permission.BlockedError`) is not user text and is never sent.
 - Subagent results, shell output, system updates and compaction summaries stay in OpenCode.
-- OpenChamber's agent tools are not offered to the CLI. The maintainer declined an MCP bridge for them, and the README says the tools are unavailable during an Antigravity turn.
+- This plugin's own provider does not offer OpenChamber's agent tools to the CLI. The maintainer declined an MCP bridge for that provider; OpenCode's built-in provider offers the tools through its own bridge.
 - The child process gets the server's environment without variables whose names start with `OPENCODE_` or `OPENCHAMBER_` (`acp/child-env.ts`).
 
 ## Turns
@@ -48,6 +48,13 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - `contributes.tools` in `package.json` has one rule per name, with its label, icon and subtitle. A new kind changes both files.
 - Paths inside the project are shown relative to it.
 - The "Ran N commands" header above the rows belongs to OpenChamber. An extension cannot change it.
+
+## Pages through the built-in provider
+
+- agy 1.5.27 ended an MCP tool call after 3 minutes with `MCP tool call to server "opencode-…" timed out after 3m0s: context deadline exceeded`, so bridged pages cannot wait for an answer. The plugin refuses a bridged `awaitAnswer` call and tells agy to call again with `answerLater`.
+- Do not rewrite the call's arguments. OpenChamber draws the page from agy's own arguments, so a rewritten call would not become an answer-later page. The refusal returns `ok: false`, which draws no page.
+- The page and its answer line up when the built-in provider pairs the bridged call with agy's tool entry. An unpaired call runs as `acp_bridge_<uuid>`, which has no transcript entry, so its page is not drawn. The second call carries `answerLater` in the paired entry.
+- The wrapper rethrows the signal's abort reason when a passed-through call rejects after a stop. Otherwise OpenCode's promise adapter can replace the tool's abort error with an interruption error.
 
 ## Switching to another provider
 

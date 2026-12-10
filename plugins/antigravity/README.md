@@ -76,7 +76,7 @@ The CLI runs on your computer with its own tools, system prompt and conversation
 
 The CLI's tool calls show as Read, Edit, Delete, Move, Search, Shell, Think, Fetch, Switch Mode and Tool rows, with the file path or command beside the label. A path inside the project is shown relative to it. OpenChamber's header above the rows counts each call as a command.
 
-Earlier messages from before you switched to Antigravity do not reach the CLI. The chat says so once. OpenCode's fork and revert do not reach it. A message sent during a turn does not change that turn; it is delivered with the next request. OpenChamber's own agent tools are unavailable during an Antigravity turn.
+Earlier messages from before you switched to Antigravity do not reach the CLI. The chat says so once. OpenCode's fork and revert do not reach it. A message sent during a turn does not change that turn; it is delivered with the next request. OpenChamber's own agent tools are unavailable during a turn with this extension's provider. OpenCode's built-in provider offers them through its bridge, as described in "With OpenCode's built-in Antigravity provider".
 
 When you switch a session from Antigravity to a model from another provider, that model sees each of the CLI's tool calls as text, with the tool, its input and its result.
 
@@ -102,6 +102,8 @@ It is most useful with the CLI's own commands: the CLI runs them inside its turn
 ## With OpenCode's built-in Antigravity provider
 
 Some OpenCode builds bring their own Google Antigravity provider (opencode#68406, behind the `antigravity` flag). With one of those, the extension can stay enabled: it offers no provider of its own, so OpenCode's runs every Antigravity turn, and the extension keeps the logo and the Long-running tools section. In an OpenCode 2.5.0 build of that branch, OpenCode's model list held only the built-in provider's models, and the extension added no provider, account or CLI process.
+
+Pages Antigravity shows through the built-in provider do not wait for an answer. You can answer whenever you like, and Antigravity gets your answer as a message. If Antigravity first tries to show a waiting page, the extension turns it down and Antigravity asks again with a page you can answer later.
 
 ## Permissions
 
