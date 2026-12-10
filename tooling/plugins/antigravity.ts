@@ -24,6 +24,8 @@ export const antigravityManifest = () => {
       engines: { openchamber: string };
       contributes: {
         panel: { id: string; name: string; icon: string };
+        capabilities: string[];
+        statusSection: { entry: string; title: string; height: number; defaultExpanded: boolean; requiresProject: boolean };
         opencodePlugin: string;
         providerLogos: { antigravity: string };
         tools: { match: string; name: string; icon: string; subtitle: string; output: string; language?: string }[];
@@ -39,6 +41,7 @@ export const assertAntigravityManifest = async (manifest: unknown): Promise<void
   if (!result.ok) throw new Error(`Invalid Antigravity manifest: ${result.code}: ${result.message}`);
   const contributes = result.manifest.contributes;
   if (!('opencodePlugin' in contributes) || !('providerLogos' in contributes)) throw new Error('Missing Antigravity contributions');
+  if (!contributes.capabilities?.includes('sessions') || !contributes.statusSection || typeof contributes.statusSection !== 'object' || contributes.statusSection.entry !== 'dist/status/long-running.html') throw new Error('Missing Antigravity status section or sessions capability');
   const matchList = contributes.tools?.map((rule) => rule.match) ?? [];
   const matches = new Set(matchList);
   if (matchList.length !== TOOL_NAMES.length || matches.size !== TOOL_NAMES.length || TOOL_NAMES.some((name) => !matches.has(name))) throw new Error('Invalid Antigravity tool matches');
@@ -92,7 +95,7 @@ const validateFiles = async (directory: string): Promise<void> => {
 };
 
 export const validateAntigravityTree = async (root: string): Promise<void> => {
-  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json', 'dist/plugin/index.js', 'dist/plugin/package.json', 'assets/antigravity.svg']) {
+  for (const file of ['package.json', 'README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'dist/manifests/package.json', 'dist/plugin/index.js', 'dist/plugin/package.json', 'dist/status/long-running.html', 'dist/status/main.js', 'assets/antigravity.svg']) {
     if (!existsSync(resolve(root, file))) throw new Error(`Missing release asset: ${file}`);
   }
   const manifest = await Bun.file(resolve(root, 'package.json')).json();
@@ -117,6 +120,12 @@ export async function buildAntigravity(): Promise<void> {
   if (!result.success) throw new Error(`Antigravity bundling failed: ${result.logs.join('\n')}`);
   assertAntigravityImports(await Bun.file(resolve(output, 'plugin/index.js')).text());
   await Bun.write(resolve(output, 'plugin/package.json'), '{ "type": "module" }\n');
+  const status = await Bun.build({
+    entrypoints: [resolve(plugin, 'src/status/main.ts')], outdir: resolve(output, 'status'),
+    naming: 'main.js', format: 'iife', target: 'browser', minify: true, splitting: false, sourcemap: 'none',
+  });
+  if (!status.success) throw new Error(`Antigravity status bundling failed: ${status.logs.join('\n')}`);
+  await cp(resolve(plugin, 'status/long-running.html'), resolve(output, 'status/long-running.html'));
   const manifest = antigravityManifest();
   await assertAntigravityManifest(manifest);
   await mkdir(resolve(output, 'manifests'), { recursive: true });

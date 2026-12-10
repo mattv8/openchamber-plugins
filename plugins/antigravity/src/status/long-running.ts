@@ -26,24 +26,7 @@ export function elapsed(ms: number): string {
   return remainder === 0 ? `${hours} h+` : `${hours} h ${remainder} min+`;
 }
 
-export function relativeTarget(target: string, projectDirectory: string): string {
-  const normalize = (path: string): string => {
-    const parts: string[] = [];
-    for (const part of path.replaceAll("\\", "/").split("/")) {
-      if (part === ".." && parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
-      else if (part !== "." && part !== "") parts.push(part);
-    }
-    return `${path.startsWith("/") || path.startsWith("\\") ? "/" : ""}${parts.join("/")}`;
-  };
-  const normalizedTarget = normalize(target);
-  const directory = normalize(projectDirectory).replace(/\/+$/, "");
-  const prefix = `${directory}/`;
-  return normalizedTarget.startsWith(prefix) && normalizedTarget.length > prefix.length
-    ? normalizedTarget.slice(prefix.length).replaceAll("/", target.includes("\\") ? "\\" : "/")
-    : target;
-}
-
-export function rows(seen: Seen, sessions: GuestSessionRecord[], now: number, projectDirectory: string): { rows: Row[]; hidden: number } {
+export function rows(seen: Seen, sessions: GuestSessionRecord[], now: number): { rows: Row[]; hidden: number } {
   const held = sessions.flatMap(session => {
     const observation = seen.get(session.id);
     const tool = session.tool;
@@ -62,7 +45,7 @@ export function rows(seen: Seen, sessions: GuestSessionRecord[], now: number, pr
     rows: visible.slice(0, MAX_ROWS).map(({ session, observation }) => ({
       id: session.id,
       title: session.title || "Untitled session",
-      subtitle: observation.target ? `${observation.name} · ${relativeTarget(observation.target, projectDirectory)}` : observation.name,
+      subtitle: observation.target ? `${observation.name} · ${observation.target}` : observation.name,
       meta: elapsed(now - observation.since),
       ...(session.parentId ? { badge: { label: "Subagent" } } : {}),
     })),

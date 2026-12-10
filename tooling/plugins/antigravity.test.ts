@@ -12,7 +12,18 @@ test('the release manifest declares the provider contributions', async () => {
     panel: { id: 'antigravity', name: 'Google Antigravity', icon: 'assets/antigravity.svg' },
     opencodePlugin: 'dist/plugin',
     providerLogos: { antigravity: 'assets/antigravity.svg' },
+    capabilities: ['sessions'],
+    statusSection: { entry: 'dist/status/long-running.html', title: 'Long-running tools', height: 96, defaultExpanded: true, requiresProject: true },
   });
+});
+
+test('the release manifest requires the status section and sessions capability', async () => {
+  const missingCapability = antigravityManifest();
+  missingCapability.openchamber.contributes.capabilities = [];
+  await expect(assertAntigravityManifest(missingCapability)).rejects.toThrow();
+  const missingEntry = antigravityManifest();
+  missingEntry.openchamber.contributes.statusSection.entry = '';
+  await expect(assertAntigravityManifest(missingEntry)).rejects.toThrow();
 });
 
 test('the release manifest applies a valid release version and rejects lower versions', () => {
@@ -97,6 +108,13 @@ test('release validation rejects a missing plugin entry', async () => {
       await writeFile(resolve(root, file), '');
     }
     await expect(validateAntigravityTree(root)).rejects.toThrow('dist/plugin/index.js');
+    await mkdir(resolve(root, 'dist/plugin'), { recursive: true });
+    await writeFile(resolve(root, 'dist/plugin/index.js'), '');
+    await writeFile(resolve(root, 'dist/plugin/package.json'), '');
+    await expect(validateAntigravityTree(root)).rejects.toThrow('dist/status/long-running.html');
+    await mkdir(resolve(root, 'dist/status'), { recursive: true });
+    await writeFile(resolve(root, 'dist/status/long-running.html'), '');
+    await expect(validateAntigravityTree(root)).rejects.toThrow('dist/status/main.js');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
