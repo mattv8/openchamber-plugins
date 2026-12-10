@@ -16,7 +16,7 @@ The extension's tests run against a scripted stand-in for the CLI inside OpenCod
 
 ## Requirements
 
-- OpenChamber 2.8.1 or later. The plugin has been tested with OpenCode 2.4.3 and 2.4.5.
+- OpenChamber 2.8.2 or later. The plugin has been tested with OpenCode 2.4.3 and 2.4.5.
 - The Antigravity CLI installed and signed in.
 - OpenChamber starts OpenCode itself, which is the default. If OpenChamber connects to an OpenCode it did not start, the extension's entry in **Settings → Extensions** offers **Add to global config**. This loads the plugin into that OpenCode when it runs on the same machine.
 
@@ -28,7 +28,7 @@ In **Settings → Extensions → Add extension**, paste this Git URL and choose 
 https://github.com/mattv8/openchamber-plugins.git#antigravity
 ```
 
-Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode. OpenChamber checks that branch for updates and shows **Update available** on the extension's card.
+Keep `#antigravity` at the end: that branch holds the prebuilt package. Choose **Allow and enable** to let it add a plugin to OpenCode and read your sessions for the Long-running tools section. OpenChamber checks that branch for updates and shows **Update available** on the extension's card. Updating from 0.1 asks once more, for the sessions permission.
 
 Each version is also on the [releases page](https://github.com/mattv8/openchamber-plugins/releases) as `antigravity.zip`. A ZIP install does not update.
 
@@ -83,6 +83,23 @@ Text you did not submit, including subagent results, shell output, compaction su
 The plugin notes each message when you submit it and clears the note just before handing the message to the CLI. A message without a note is never sent, so a message is handed over at most once, and a forked session does not resend its parent's messages. If the note cannot be cleared, the message is not sent and the turn fails with "Antigravity could not record this message, so it was not sent. It goes out with your next message." If a turn fails before a message reaches the CLI, for example because the CLI was not found, that message is sent with your next message. The plugin keeps at most 50 submitted messages per session that have not been sent, and messages you sent while another model was answering are not sent to the CLI when you switch to an Antigravity model.
 
 Session titles and compaction summaries are made locally without a model. Compacting does not shrink the CLI's own context. A failed turn is not retried because a retry would run the agent's tools twice.
+
+## Long-running tools
+
+The extension adds a **Long-running tools** section to the Work Status panel. It lists the project's sessions whose turn has stayed on the same tool for at least a minute, with the tool, its file when it has one, and how long. Select a row to open the session; its own Stop button ends the turn.
+
+- The time counts from when the section first saw the tool, so it reads `4 min+`: the tool may have started earlier. Collapsing the section restarts the count.
+- The tool is the turn's newest one, as OpenChamber reports it. When the agent thinks for a long time after a tool finished, that tool still shows.
+- A session waiting for your answer to a permission request or a question is not listed, because OpenChamber already asks you about it.
+- A subagent's session is listed with a **Subagent** badge. Its parent, whose tool is the subagent, is then left out, so one wait shows once. With subagents inside subagents, only the deepest one that's still waiting shows.
+- At most 8 sessions show, longest first. A line under them counts the rest.
+- A command's text never shows, only the tool's name, because OpenChamber does not pass it to extensions.
+
+It is most useful with the CLI's own commands: the CLI runs them inside its turn, so OpenChamber lists no background task for them, and the session only reads as running.
+
+## With OpenCode's built-in Antigravity provider
+
+Some OpenCode builds bring their own Google Antigravity provider (opencode#68406, behind the `antigravity` flag). With one of those, the extension can stay enabled: it offers no provider of its own, so OpenCode's runs every Antigravity turn, and the extension keeps the logo and the Long-running tools section. In an OpenCode 2.5.0 build of that branch, OpenCode's model list held only the built-in provider's models, and the extension added no provider, account or CLI process.
 
 ## Permissions
 
