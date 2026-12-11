@@ -27,6 +27,7 @@ let generation = 0;
 let sessionGeneration = 0;
 let projectGeneration = 0;
 let stopDirectory: (() => void) | undefined;
+let stopReady: (() => void) | undefined;
 let stopProjects: (() => void) | undefined;
 let stopSessions: (() => void) | undefined;
 let banner: BannerHandle | undefined;
@@ -180,15 +181,18 @@ function subscribe(): void {
   ++projectGeneration;
   ++sessionGeneration;
   stopDirectory?.();
+  stopReady?.();
   stopProjects?.();
   stopSessions?.();
   stopProjects = undefined;
   stopSessions = undefined;
   let watchingDirectory: string | null | undefined;
-  stopDirectory = host.onDirectory(nextDirectory => {
-    if (currentGeneration !== generation || nextDirectory === watchingDirectory) return;
+  let watchingOwner: string | null | undefined;
+  const watchDirectory = (nextDirectory: string | null, nextOwner: string | null | undefined): void => {
+    if (currentGeneration !== generation || (nextDirectory === watchingDirectory && nextOwner === watchingOwner)) return;
     watchingDirectory = nextDirectory;
-    if (directory !== nextDirectory) {
+    watchingOwner = nextOwner;
+    if (directory !== nextDirectory || (nextOwner !== undefined && nextOwner !== projectId)) {
       resetData();
       noProject = false;
       projectsError = false;
@@ -203,7 +207,7 @@ function subscribe(): void {
     stopSessions = undefined;
     ++sessionGeneration;
     projectId = null;
-    if (!nextDirectory) {
+    if (!nextDirectory || nextOwner === null) {
       resetData();
       noProject = true;
       projectsError = false;
@@ -211,7 +215,23 @@ function subscribe(): void {
       render();
       return;
     }
-    watchProjects(nextDirectory, currentGeneration, currentProjectGeneration);
+    if (nextOwner !== undefined) {
+      projectId = nextOwner;
+      noProject = false;
+      watchSessions(nextOwner, currentGeneration);
+      render();
+    } else {
+      watchProjects(nextDirectory, currentGeneration, currentProjectGeneration);
+    }
+  };
+  stopReady = host.onReady(context => {
+    const owner = "projectId" in context && (typeof context.projectId === "string" || context.projectId === null)
+      ? context.projectId
+      : undefined;
+    watchDirectory(context.directory, owner);
+  });
+  stopDirectory = host.onDirectory(nextDirectory => {
+    if (nextDirectory !== watchingDirectory) watchDirectory(nextDirectory, undefined);
   });
 }
 
@@ -232,6 +252,7 @@ window.addEventListener("pagehide", () => {
   clearInterval(interval);
   resize.disconnect();
   stopDirectory?.();
+  stopReady?.();
   stopProjects?.();
   stopSessions?.();
   host.dispose();
