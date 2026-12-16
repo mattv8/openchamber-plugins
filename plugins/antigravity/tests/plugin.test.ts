@@ -1041,6 +1041,33 @@ test.skipIf(process.platform === "win32")("cleanup closes the agent even when a 
 
 const OTHER_MODEL = { id: "other-model", providerID: "other" };
 
+test.each(["context", "compaction", "generate", "title"] as const)("%s converts fork-hosted tools by origin and leaves native and other providers' tools intact", async (kind) => {
+  const { fake } = await start({ cache: CACHE });
+  const names = ["shell", "read", "subagent", "openchamber_render", "execute"];
+  const hosted = names.flatMap((name) => [
+    { type: "tool-call", id: name, name, input: { query: "fixture" }, providerExecuted: true },
+    { type: "tool-result", id: name, name, result: { type: "text", value: "done" }, providerExecuted: true },
+  ]);
+  const local = { type: "tool-call", id: "local", name: "shell", input: {} };
+  const messages: Messages = [
+    { role: "assistant", id: "fork", content: [...hosted, local] },
+    { role: "tool", content: [{ type: "tool-result", id: "local", name: "shell", result: { type: "text", value: "native" } }] },
+    { role: "assistant", id: "foreign", content: hosted },
+  ];
+  fake.setStoredRecords(SESSION_ID, { data: [
+    { type: "assistant", id: "fork", model: MODEL_REF, metadata: { acpBackend: "antigravity" } },
+    { type: "assistant", id: "foreign", model: OTHER_MODEL },
+  ] });
+  const input = { ...request(messages), model: { providerID: "anthropic", id: "claude" }, agent: "build", tools: {} };
+  const output = await fake.fireSession(kind, input);
+  expect(output.messages[0]?.content).toEqual([
+    ...names.map((name) => ({ type: "text", text: `Antigravity tool ${name} ({"query":"fixture"}) result:\ndone` })),
+    local,
+  ]);
+  expect(output.messages.slice(1)).toEqual(messages.slice(1));
+  expect((await fake.fireSession(kind, { ...input, messages, model: MODEL_REF })).messages).toBe(messages);
+});
+
 test.each(["context", "compaction", "generate", "title"] as const)("%s rewrites hosted runs for other providers even without ownership", async (kind) => {
   const { fake } = await start({ cache: CACHE, foreignProvider: true });
   const messages: Messages = [{ role: "assistant", content: [

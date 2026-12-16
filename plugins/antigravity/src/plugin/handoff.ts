@@ -1,4 +1,6 @@
 import type { Message } from "./host.js";
+import { PROVIDER_ID } from "./catalog.js";
+import { storedList } from "./user-input.js";
 
 type Part = Message["content"][number];
 
@@ -34,10 +36,27 @@ function resultText(result: unknown): string {
   return typeof data.value === "string" ? data.value : json(data.value);
 }
 
-function isTool(part: Part): boolean {
+function hosted(part: Part): boolean {
   return part != null && part.providerExecuted === true && typeof part.name === "string"
-    && (part.name.startsWith("antigravity_") || (part.name === "todowrite" && part.id?.startsWith("antigravity-plan-") === true))
     && (part.type === "tool-call" || part.type === "tool-result");
+}
+
+function knownName(part: Part): boolean {
+  return part.name?.startsWith("antigravity_") === true || (part.name === "todowrite" && part.id?.startsWith("antigravity-plan-") === true);
+}
+
+export async function handoff(messages: Message[], read: () => Promise<unknown>): Promise<Message[]> {
+  const origins = new Set<string>();
+  const needsOrigin = messages.some(message => message?.role === "assistant" && message.id
+    && message.metadata?.acpBackend === undefined && Array.isArray(message.content)
+    && message.content.some(part => hosted(part) && !knownName(part)));
+  if (needsOrigin) {
+    for (const item of storedList(await read()) ?? []) {
+      const reply = record(item);
+      if (reply.type === "assistant" && typeof reply.id === "string" && record(reply.model).providerID === PROVIDER_ID) origins.add(reply.id);
+    }
+  }
+  return replaceToolRunsWithText(messages, origins);
 }
 
 function textPart(result: Part, call?: Part): Part {
@@ -49,10 +68,13 @@ function textPart(result: Part, call?: Part): Part {
   return { type: "text", text: `Antigravity tool ${result.name}${suffix} ${status}:\n${resultText(result.result)}`, ...(cache === undefined ? {} : { cache }) };
 }
 
-export function replaceToolRunsWithText(messages: Message[]): Message[] {
+export function replaceToolRunsWithText(messages: Message[], origins: ReadonlySet<string> = new Set()): Message[] {
   let changed = false;
   const rewritten: Message[] = [];
   for (const message of messages) {
+    const backend = message?.metadata?.acpBackend;
+    const antigravity = backend === PROVIDER_ID || (backend === undefined && !!message?.id && origins.has(message.id));
+    const isTool = (part: Part) => hosted(part) && (antigravity || knownName(part));
     if (message?.role !== "assistant" || !Array.isArray(message.content) || !message.content.some(isTool)) {
       rewritten.push(message);
       continue;

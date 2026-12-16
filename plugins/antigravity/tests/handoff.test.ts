@@ -1,9 +1,19 @@
 import { expect, test } from "bun:test";
-import { replaceToolRunsWithText } from "../src/plugin/handoff.js";
+import { handoff, replaceToolRunsWithText } from "../src/plugin/handoff.js";
 import type { Message } from "../src/plugin/host.js";
 
 const call = { type: "tool-call", id: "1", name: "antigravity_read", providerExecuted: true, input: { path: "a" } };
 const result = { type: "tool-result", id: "1", name: "antigravity_read", providerExecuted: true, result: { type: "text", value: "done" } };
+
+test("fork metadata identifies hosted shell results outside the latest stored window", async () => {
+  const content = [{ ...call, name: "shell" }, { ...result, name: "shell" }];
+  const other: Message = { role: "assistant", id: "other", metadata: { acpBackend: "other" }, content };
+  const messages = await handoff([{
+    role: "assistant", id: "old", metadata: { acpBackend: "antigravity" }, content,
+  }, other], async () => { throw new Error("should not read history"); });
+  expect(messages[0]?.content).toEqual([{ type: "text", text: 'Antigravity tool shell ({"path":"a"}) result:\ndone' }]);
+  expect(messages[1]).toBe(other);
+});
 
 test("rewrites only Antigravity plan tasks and preserves unrelated native tasks", () => {
   const planCall = { ...call, id: "antigravity-plan-1", name: "todowrite" };

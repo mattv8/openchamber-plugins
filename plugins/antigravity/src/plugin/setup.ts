@@ -6,7 +6,7 @@ import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PA
 import { createConversationStore } from "./conversation-store.js";
 import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
 import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
-import { replaceToolRunsWithText } from "./handoff.js";
+import { handoff } from "./handoff.js";
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
 import { createPermissionBridge } from "./permission-bridge.js";
@@ -213,9 +213,9 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
     // Unscoped and unowned: a session can switch to this provider later, and its submissions must already be recorded.
     () => ctx.session.hook("prompt", (input) => inputs.outbox.submitted(input.sessionID, input.messageID)),
     // Unscoped and unowned: other providers must receive earlier Antigravity tool runs as text.
-    ...(["context", "compaction", "generate", "title"] as const).map((name): RegistrationStep => () => ctx.session.hook(name, (input) => {
+    ...(["context", "compaction", "generate", "title"] as const).map((name): RegistrationStep => () => ctx.session.hook(name, async (input) => {
       try {
-        if (input.model.providerID !== PROVIDER_ID) input.messages = replaceToolRunsWithText(input.messages);
+        if (input.model.providerID !== PROVIDER_ID) input.messages = await handoff(input.messages, () => storedRecords(ctx, input.sessionID));
       } catch {
         // A malformed request must not break another provider.
       }
