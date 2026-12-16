@@ -32,6 +32,7 @@ interface Snapshot {
 }
 
 function historicalTurns(prior: readonly unknown[], fresh: boolean) {
+  if (prior.some(item => record(item) && item.type === "compaction")) return uncertain();
   const assistants = prior.filter(item => record(item) && item.type === "assistant");
   const foreign = assistants.some(item => record(item) && record(item.model) && typeof item.model.providerID === "string" && !isLocalReply(item));
   if (!foreign) return [];
