@@ -55,6 +55,7 @@ export async function createBridge(): Promise<Bridge> {
   let active = true;
   let current: Turn | undefined;
   const pending = new Set<() => void>();
+  const requests = new Map<string | number, (() => void) | null>();
 
   const server = createServer((request, response) => {
     if (!authorized(request.headers.authorization ?? null, token, active)) {
@@ -84,7 +85,15 @@ export async function createBridge(): Promise<Bridge> {
       }
       const id = message.id;
       if (message.method === "notifications/initialized") { response.writeHead(202).end(); return; }
+      if (message.method === "notifications/cancelled" && id === undefined) {
+        const requestId = object(message.params) ? message.params.requestId : undefined;
+        if (typeof requestId === "string" || typeof requestId === "number") requests.get(requestId)?.();
+        response.writeHead(202).end();
+        return;
+      }
       if (typeof id !== "string" && typeof id !== "number") { fail(response, null, -32600, "Invalid request id"); return; }
+      const reused = requests.has(id);
+      if (turn) requests.set(id, null);
       if (message.method === "initialize") {
         const params = object(message.params) ? message.params : {};
         reply(response, id, { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" } });
@@ -119,6 +128,7 @@ export async function createBridge(): Promise<Bridge> {
         turn.signal.removeEventListener("abort", cancel);
         response.removeListener("close", cancel);
         pending.delete(cancel);
+        if (requests.get(id) === cancel) requests.set(id, null);
       };
       const cancel = () => {
         if (done) return;
@@ -129,6 +139,7 @@ export async function createBridge(): Promise<Bridge> {
       };
       const timer = setTimeout(cancel, DEADLINE_MS);
       pending.add(cancel);
+      if (!reused) requests.set(id, cancel);
       turn.signal.addEventListener("abort", cancel, { once: true });
       response.once("close", cancel);
       const part: Extract<Part, { type: "tool-call" }> = { type: "tool-call", toolCallId: randomUUID(), toolName: params.name, input: JSON.stringify(args) };
@@ -162,6 +173,7 @@ export async function createBridge(): Promise<Bridge> {
     begin(turn) {
       if (!active || current) throw new Error("Bridge already has an active turn");
       const binding = { ...turn };
+      requests.clear();
       current = binding;
       return () => {
         if (current !== binding) return;
