@@ -6,7 +6,7 @@
  * [die], [spawn-child], [usage:<used>/<size>], [no-usage]. Other text is echoed with the current model.
  * FAKE_AGY_LOG receives request records and startup argument/environment names.
  * FAKE_AGY_STATE persists known session ids across processes.
- * FAKE_AGY_MODE selects silent-init, exit-init, auth-init, silent-new, close-stdout, or http-only.
+ * FAKE_AGY_MODE selects silent-init, exit-init, auth-init, silent-new, close-stdout, http-only, or embedded-context.
  * [bad-update] emits a malformed notification containing SECRET-PAYLOAD.
  */
 import { AgentSideConnection, ndJsonStream, RequestError } from "@agentclientprotocol/sdk";
@@ -178,7 +178,7 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (process.env.FAKE_AGY_MODE === "exit-init") process.exit(1);
       if (process.env.FAKE_AGY_MODE === "auth-init") throw RequestError.authRequired();
       if (process.env.FAKE_AGY_MODE === "http-only") return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
-      return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {} } } };
+      return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true, ...(process.env.FAKE_AGY_MODE === "embedded-context" ? { embeddedContext: true } : {}) }, sessionCapabilities: { resume: {}, close: {} } } };
     },
     authenticate: (params) => { log("authenticate", params); return {}; },
     newSession: async (params) => {

@@ -3,6 +3,8 @@ import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import type { AgentConnection, AgentSession, AgentUpdate, ConversationState, PermissionOutcome, SessionLayerOptions, TurnRequest, TurnResult } from "../../src/plugin/types.js";
 import { AgentFailure } from "../../src/plugin/types.js";
 import { createSessionLayer } from "../../src/plugin/acp/session.js";
+import { createConversationStore, noteConnection } from "../../src/plugin/conversation-store.js";
+import type { PluginContext } from "../../src/plugin/host.js";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -84,9 +86,15 @@ const signal = () => new AbortController().signal;
 test("a failed page claim cannot dispatch an empty prompt", async () => {
   const { layer, connections } = setup();
   const current = observer();
-  const outcome = layer.run(request("chat"), { ...current, claimPages: async () => [] }, signal()).catch((error: unknown) => error);
+  let restored = false;
+  const outcome = layer.run(request("chat"), {
+    ...current,
+    beforePrompt: async () => async () => { restored = true; },
+    claimPages: async () => [],
+  }, signal()).catch((error: unknown) => error);
   expect(await outcome).toBeInstanceOf(Error);
   expect(connections[0]?.prompts).toHaveLength(0);
+  expect(restored).toBe(true);
   await layer.close();
 });
 
@@ -163,6 +171,512 @@ test("resumes saved conversations and replaces a failed resume", async () => {
   expect(secondObserver.states).toEqual(["fresh"]);
   expect(stored.get("b")).toBe("acp-2");
   expect(reported).toHaveLength(3);
+});
+
+test("does not resume when the connection explicitly lacks resume support", async () => {
+  const { layer, connections, stored } = setup();
+  await layer.listModels();
+  stored.set("a", "saved");
+  Object.assign(connections[0]!, { supportsResume: false });
+  const seen = observer();
+  const turn = layer.run(request("a"), seen, signal());
+  await tick();
+  expect(connections[0]!.calls).not.toContain("resume saved");
+  expect(seen.states).toEqual(["fresh"]);
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await turn;
+  await layer.close();
+});
+
+test("cached conversations are not reused after their stored ownership changes", async () => {
+  const { layer, connections, stored } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await first;
+  stored.delete("a");
+  const next = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connections[0]!.prompts[1]!.input.sessionId).not.toBe("acp-1");
+  connections[0]!.prompts[1]!.response.resolve(result);
+  await next;
+  await layer.close();
+});
+
+test("a moved session cannot finish an in-flight resume or overwrite its new binding", async () => {
+  const { layer, connections, stored } = setup();
+  await layer.listModels();
+  stored.set("a", "saved");
+  const opening = deferred<AgentSession>();
+  connections[0]!.resumeSession = () => opening.promise;
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  stored.set("a", "new-owner");
+  opening.resolve({ sessionId: "saved", models, currentModel: "model" });
+  await tick();
+  connections[0]!.prompts[0]?.response.resolve(result);
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(stored.get("a")).toBe("new-owner");
+  expect(connections[0]!.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("an account change during a binding write prevents prompt dispatch", async () => {
+  const values = new Map<string, unknown>();
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) {
+      if (key === "conversation:a") { entered.resolve(); await release.promise; }
+      values.set(key, value);
+    },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await entered.promise;
+  await noteConnection(storage, "removed");
+  release.resolve();
+  await tick();
+  connection.prompts[0]?.response.resolve(result);
+  expect(await turn).toBeInstanceOf(Error);
+  expect(connection.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("a later turn opens a fresh conversation after the account changes", async () => {
+  const values = new Map<string, unknown>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  await noteConnection(storage, "removed");
+  const seen = observer();
+  const next = layer.run(request("a"), seen, signal());
+  await tick(); connection.prompts[1]!.response.resolve(result); await next;
+  expect(seen.states).toEqual(["fresh"]);
+  expect(connection.prompts[1]!.input.sessionId).not.toBe(connection.prompts[0]!.input.sessionId);
+  await layer.close();
+});
+
+test("an account change during page claim does not dispatch or replay the claim", async () => {
+  const values = new Map<string, unknown>();
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  let modeChecks = 0;
+  Object.assign(connection, { selectMode: async () => { modeChecks++; } });
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  let claims = 0;
+  let restores = 0;
+  const turn = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(),
+    beforePrompt: async () => async () => { restores++; },
+    claimPages: async () => { claims++; entered.resolve(); await release.promise; return [{ kind: "text", text: "answer" }]; },
+  }, signal()).catch((error: unknown) => error);
+  await entered.promise;
+  await noteConnection(storage, "removed");
+  release.resolve();
+  await tick();
+  connection.prompts[0]?.response.resolve(result);
+  expect(await turn).toBeInstanceOf(Error);
+  expect(connection.prompts).toHaveLength(0);
+  expect(claims).toBe(1);
+  expect(restores).toBe(1);
+  expect(modeChecks).toBe(2);
+  await layer.close();
+});
+
+test("an account change during final mode confirmation prevents dispatch and restores the outbox", async () => {
+  const values = new Map<string, unknown>();
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  let modeChecks = 0;
+  Object.assign(connection, { selectMode: async () => {
+    if (++modeChecks === 3) { entered.resolve(); await release.promise; }
+  } });
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  let restores = 0;
+  const turn = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(),
+    beforePrompt: async () => async () => { restores++; },
+    claimPages: async () => [{ kind: "text", text: "answer" }],
+  }, signal()).catch((error: unknown) => error);
+  await entered.promise;
+  await noteConnection(storage, "removed");
+  release.resolve();
+  await tick();
+  connection.prompts[0]?.response.resolve(result);
+  expect(await turn).toBeInstanceOf(Error);
+  expect(connection.prompts).toHaveLength(0);
+  expect(restores).toBe(1);
+  await layer.close();
+});
+
+test("an unfinished account invalidation during final mode confirmation prevents dispatch", async () => {
+  const values = new Map<string, unknown>();
+  const modeEntered = deferred<void>();
+  const modeRelease = deferred<void>();
+  const writeEntered = deferred<void>();
+  const writeRelease = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) {
+      if (key === "conversationGeneration") { writeEntered.resolve(); await writeRelease.promise; }
+      values.set(key, value);
+    },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  let checks = 0;
+  Object.assign(connection, { selectMode: async () => {
+    if (++checks === 3) { modeEntered.resolve(); await modeRelease.promise; }
+  } });
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  let restores = 0;
+  const turn = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(), beforePrompt: async () => async () => { restores++; },
+    claimPages: async () => [{ kind: "text", text: "answer" }],
+  }, signal()).catch((error: unknown) => error);
+  await modeEntered.promise;
+  const invalidation = noteConnection(storage, "removed");
+  await writeEntered.promise;
+  modeRelease.resolve();
+  await tick();
+  connection.prompts[0]?.response.resolve(result);
+  expect(await turn).toBeInstanceOf(Error);
+  expect(connection.prompts).toHaveLength(0);
+  expect(restores).toBe(1);
+  writeRelease.resolve();
+  await invalidation;
+  await layer.close();
+});
+
+test("a pending reconnect cannot authorize a turn before its generation is saved", async () => {
+  const values = new Map<string, unknown>([["conversationGeneration", "removed:old"]]);
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) {
+      if (key === "conversationGeneration") { entered.resolve(); await release.promise; }
+      values.set(key, value);
+    },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const reconnect = noteConnection(storage, "active");
+  await entered.promise;
+  expect(await layer.run(request("a"), observer(), signal()).catch((error: unknown) => error)).toBeInstanceOf(Error);
+  expect(connection.prompts).toHaveLength(0);
+  release.resolve();
+  await reconnect;
+  await layer.close();
+});
+
+test("a pending initial active observation does not block an unbound account", async () => {
+  const values = new Map<string, unknown>();
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  let held = false;
+  const storage: PluginContext["storage"] = {
+    async get(key) {
+      if (key === "conversationGeneration" && !held) { held = true; entered.resolve(); await release.promise; }
+      return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>;
+    },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const active = noteConnection(storage, "active");
+  await entered.promise;
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connection.prompts).toHaveLength(1);
+  connection.prompts[0]!.response.resolve(result);
+  await turn;
+  release.resolve();
+  await active;
+  await layer.close();
+});
+
+test("the final mode confirmation is followed by prompt dispatch without another storage read", async () => {
+  const connection = new FakeConnection();
+  let modeChecks = 0;
+  let confirmed = false;
+  let lateRead = false;
+  Object.assign(connection, { selectMode: async () => { if (++modeChecks === 3) confirmed = true; } });
+  const stored = new Map<string, string>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { stored.delete(id); },
+      accountGeneration: async () => { if (confirmed) lateRead = true; return undefined; },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const turn = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(), claimPages: async () => [{ kind: "text", text: "answer" }],
+  }, signal());
+  await tick();
+  expect(connection.prompts).toHaveLength(1);
+  expect(lateRead).toBe(false);
+  connection.prompts[0]!.response.resolve(result);
+  await turn;
+  await layer.close();
+});
+
+test("a turn waits for a retiring session before reopening", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  const closing = deferred<void>();
+  connections[0]!.closeSession = async () => { await closing.promise; };
+  const removing = layer.remove("a");
+  const next = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connections[0]!.calls).not.toContain("resume acp-1");
+  closing.resolve();
+  await removing;
+  await tick();
+  connections.at(-1)!.prompts.at(-1)!.response.resolve(result);
+  await next;
+  expect(connections.flatMap((connection) => connection.calls)).not.toContain("resume acp-1");
+  await layer.close();
+});
+
+test("overlapping removals retain the first retirement barrier", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connections[0]!.prompts[0]!.response.resolve(result); await first;
+  const entered = deferred<void>();
+  const closing = deferred<void>();
+  connections[0]!.closeSession = async () => { entered.resolve(); await closing.promise; };
+  const firstRemoval = layer.remove("a");
+  await entered.promise;
+  const secondRemoval = layer.remove("a");
+  const next = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connections[0]!.calls).not.toContain("resume acp-1");
+  closing.resolve();
+  await Promise.all([firstRemoval, secondRemoval]);
+  await tick();
+  connections.at(-1)!.prompts.at(-1)!.response.resolve(result);
+  await next;
+  expect(connections.flatMap((connection) => connection.calls)).not.toContain("resume acp-1");
+  await layer.close();
+});
+
+test("retirement does not delete a newer binding written while close is pending", async () => {
+  const values = new Map<string, unknown>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const store = createConversationStore(storage, "/repo");
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store,
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  const entered = deferred<void>();
+  const closing = deferred<void>();
+  connection.closeSession = async () => { entered.resolve(); await closing.promise; };
+  const removing = layer.remove("a");
+  await entered.promise;
+  await store.set("a", "new-owner");
+  closing.resolve();
+  await removing;
+  expect(await store.get("a")).toBe("new-owner");
+  await layer.close();
+});
+
+test("moving A to B and back while A closes opens a new A conversation", async () => {
+  const values = new Map<string, unknown>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const a = createConversationStore(storage, "/a");
+  const b = createConversationStore(storage, "/b");
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/a", connect: async () => connection, store: a,
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("chat"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  const entered = deferred<void>();
+  const closing = deferred<void>();
+  connection.closeSession = async () => { entered.resolve(); await closing.promise; };
+  const removal = layer.remove("chat");
+  await entered.promise;
+  await b.set("chat", "b-session");
+  const seen = observer();
+  const next = layer.run(request("chat"), seen, signal());
+  await tick();
+  expect(connection.prompts).toHaveLength(1);
+  closing.resolve();
+  await removal;
+  await tick();
+  connection.prompts[1]!.response.resolve(result);
+  await next;
+  expect(seen.states).toEqual(["fresh"]);
+  expect(connection.calls).not.toContain("resume acp-1");
+  expect(connection.calls).not.toContain("resume b-session");
+  await layer.close();
+});
+
+test("removal during the last resume revision read cannot restore the binding", async () => {
+  const connection = new FakeConnection();
+  const revision = deferred<void>();
+  const entered = deferred<void>();
+  let stored: string | undefined = "saved";
+  let reads = 0;
+  let writes = 0;
+  const layer = createSessionLayer({
+    directory: "/repo",
+    connect: async () => connection,
+    store: {
+      get: async () => {
+        if (++reads === 5) { entered.resolve(); await revision.promise; }
+        return "saved";
+      },
+      set: async (_id, value) => { writes++; stored = value; },
+      remove: async () => { stored = undefined; },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await entered.promise;
+  await layer.remove("a");
+  revision.resolve();
+  await tick();
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(writes).toBe(0);
+  expect(stored).toBeUndefined();
+  await layer.close();
+});
+
+test("a new opening cannot overwrite a binding created while it was in flight", async () => {
+  const { layer, connections, stored } = setup();
+  await layer.listModels();
+  const opening = deferred<AgentSession>();
+  connections[0]!.newSession = () => opening.promise;
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  stored.set("a", "new-owner");
+  opening.resolve({ sessionId: "late", models, currentModel: "model" });
+  await tick();
+  connections[0]!.prompts[0]?.response.resolve(result);
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(stored.get("a")).toBe("new-owner");
+  expect(connections[0]!.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("moving a session from A to B and back does not reuse A's cached conversation", async () => {
+  const values = new Map<string, unknown>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const a = new FakeConnection();
+  const b = new FakeConnection();
+  b.nextId = 10;
+  const makeLayer = (directory: string, connection: FakeConnection) => createSessionLayer({
+    directory, connect: async () => connection, store: createConversationStore(storage, directory),
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const layerA = makeLayer("/a", a);
+  const layerB = makeLayer("/b", b);
+  for (const [layer, connection] of [[layerA, a], [layerB, b], [layerA, a]] as const) {
+    const turn = layer.run(request("chat"), observer(), signal());
+    await tick();
+    connection.prompts.at(-1)!.response.resolve(result);
+    await turn;
+  }
+  expect(a.prompts.map((prompt) => prompt.input.sessionId)).toEqual(["acp-1", "acp-2"]);
+  expect(b.prompts[0]!.input.sessionId).toBe("acp-11");
+  expect(a.calls).not.toContain("resume acp-11");
+  await layerA.close();
+  await layerB.close();
+});
+
+test("a delayed opening cannot overwrite a binding moved to another directory", async () => {
+  const values = new Map<string, unknown>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { values.delete(key); },
+  };
+  const storeA = createConversationStore(storage, "/a");
+  const storeB = createConversationStore(storage, "/b");
+  const connection = new FakeConnection();
+  const opening = deferred<AgentSession>();
+  connection.newSession = () => opening.promise;
+  const layer = createSessionLayer({
+    directory: "/a", connect: async () => connection, store: storeA,
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const turn = layer.run(request("chat"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  await storeB.set("chat", "b-session");
+  opening.resolve({ sessionId: "late", models, currentModel: "model" });
+  await tick();
+  connection.prompts[0]?.response.resolve(result);
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  expect(await storeB.get("chat")).toBe("b-session");
+  expect(connection.prompts).toHaveLength(0);
+  await layer.close();
 });
 
 test("reconnects and resumes after the connection closes", async () => {
@@ -387,7 +901,60 @@ test("a mode change during delivery is checked again before submitting", async (
   }
 });
 
-test("page claim runs once after the final mode check and before the first prompt", async () => {
+test("plan and build turns use the same conversation and select each requested mode", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  const selections: Array<{ id: string; agent: string }> = [];
+  Object.assign(connection, {
+    advertisedMode: () => true,
+    selectMode: async (id: string, agent: string) => { selections.push({ id, agent }); },
+  });
+  for (const agent of ["plan", "build"]) {
+    const turn = layer.run({ ...request("chat"), agent, native: { tools: [], emit() {} } }, observer(), signal());
+    await tick();
+    connection.prompts.at(-1)!.response.resolve(result);
+    await turn;
+  }
+  expect(connection.prompts.map((prompt) => prompt.input.sessionId)).toEqual(["acp-2", "acp-2"]);
+  expect(selections.map((selection) => selection.agent)).toEqual(["plan", "plan", "build", "build"]);
+  await layer.close();
+});
+
+test("an empty conversation still needs its plan when preparation failed before dispatch", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsEmbeddedContext: true, canRebind: true });
+  const input = { ...request("a"), previousPlan: "plan", native: { tools: [], emit() {} } };
+  await expect(layer.run(input, { ...observer(), beforePrompt: async () => { throw new Error("unsent"); } }, signal())).rejects.toThrow("unsent");
+  const running = layer.run(input, observer(), signal());
+  await tick();
+  expect(connection.prompts[0]?.input.previousPlan).toBe("plan");
+  connection.prompts[0]!.response.resolve(result);
+  await running;
+  await layer.close();
+});
+
+test("a mode change during a page claim stops dispatch and restores unsent ordinary input", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  let claimed = false;
+  let restored = false;
+  Object.assign(connection, { selectMode: async () => { if (claimed) throw new Error("selector changed"); } });
+  const turn = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(),
+    beforePrompt: async () => async () => { restored = true; },
+    claimPages: async () => { claimed = true; return [{ kind: "text", text: "answer" }]; },
+  }, signal());
+  await expect(turn).rejects.toThrow("page answer was not sent");
+  expect(restored).toBe(true);
+  expect(connection.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("page claim runs once between mode checks before the first prompt", async () => {
   const { layer, connections } = setup();
   await layer.listModels();
   const connection = connections[0]!;
@@ -401,7 +968,7 @@ test("page claim runs once after the final mode check and before the first promp
     claimPages: async () => { events.push("claim"); return [{ kind: "text", text: "answer" }]; },
   }, signal());
   await tick();
-  expect(events).toEqual(["mode", "outbox", "mode", "claim", "prompt"]);
+  expect(events).toEqual(["mode", "outbox", "mode", "claim", "mode", "prompt"]);
   expect(connection.prompts[0]?.input.parts).toEqual([{ kind: "text", text: "answer" }]);
   connection.prompts[0]!.response.resolve(result);
   await running;
@@ -709,6 +1276,77 @@ test("remove aborts the active turn, closes its conversation and removes its map
   expect(await rejected).toMatchObject({ name: "AbortError" });
 });
 
+test("a CLI command may still be running after the last conversation closes", async () => {
+  const { layer, connections } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  const connection = connections[0]!;
+  const prompt = connection.prompts[0]!;
+  prompt.input.onUpdate({ kind: "tool-call", call: { toolCallId: "cmd", kind: "execute", name: "run_command" } });
+  prompt.response.resolve(result);
+  await turn;
+  await layer.remove("a");
+  await tick();
+  expect(connection.calls).not.toContain("exit");
+  await layer.close();
+});
+
+test("removing the last idle conversation retires its connection", async () => {
+  const { layer, connections } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await turn;
+  await layer.remove("a");
+  await tick();
+  expect(connections[0]!.calls).toContain("exit");
+  await layer.close();
+});
+
+test("removing one conversation does not retire a connection with another owner", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  const second = layer.run(request("b"), observer(), signal());
+  await tick();
+  for (const prompt of connections[0]!.prompts) prompt.response.resolve(result);
+  await Promise.all([first, second]);
+  await layer.remove("a");
+  expect(connections[0]!.calls).not.toContain("exit");
+  await layer.close();
+});
+
+test("removing the last owner does not retire a connection during model discovery", async () => {
+  const { layer, connections } = setup();
+  const turn = layer.run(request("a"), observer(), signal());
+  await tick();
+  const connection = connections[0]!;
+  connection.prompts[0]!.response.resolve(result);
+  await turn;
+  const opening = deferred<AgentSession>();
+  connection.newSession = () => opening.promise;
+  const discovery = layer.listModels();
+  await tick();
+  await layer.remove("a");
+  expect(connection.calls).not.toContain("exit");
+  opening.resolve({ sessionId: "discovery", models, currentModel: "model" });
+  await discovery;
+  await layer.close();
+});
+
+test("removing an active owner keeps its connection until the prompt settles", async () => {
+  const { layer, connections } = setup();
+  const turn = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  const connection = connections[0]!;
+  await layer.remove("a");
+  expect(connection.calls).not.toContain("exit");
+  connection.prompts[0]!.response.resolve(result);
+  await turn;
+  await tick();
+  expect(connection.calls).toContain("exit");
+  await layer.close();
+});
+
 test("a failed opening is retried by the next queued turn", async () => {
   const failure = new Error("opening");
   const connection = new FakeConnection();
@@ -800,6 +1438,7 @@ test("remove invalidates an opening and all previously queued turns", async () =
   opening.resolve({ sessionId: "late", models, currentModel: "model" });
   expect(await first).toMatchObject({ name: "AbortError" });
   expect(await queued).toMatchObject({ name: "AbortError" });
+  await tick();
   expect(stored.has("a")).toBe(false);
   expect(connection.calls).toContain("close late");
   expect(connection.prompts).toHaveLength(0);
@@ -861,9 +1500,126 @@ test("abandonment releases the queue while storage removal is pending", async ()
   expect(nextObserver.states).toEqual(["fresh"]);
   expect(connection.calls).not.toContain("resume acp-1");
   connection.prompts[1]!.response.resolve(result); await next;
+  const third = layer.run(request("a"), observer(), signal());
+  await tick();
+  connection.prompts[2]!.response.resolve(result);
+  await third;
+  expect(connection.prompts[2]!.input.sessionId).toBe("acp-2");
   removal.resolve();
   await tick();
   expect(stored.get("a")).toBe("acp-2");
+});
+
+test("native rebind fails closed while replacement binding removal is pending", async () => {
+  const connection = new FakeConnection();
+  Object.assign(connection, { canRebind: true });
+  const stored = new Map<string, string>();
+  const removal = deferred<void>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { await removal.promise; stored.delete(id); },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[1]!.response.resolve(result); await next;
+  const rebind = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  connection.prompts[2]?.response.resolve(result);
+  expect(await rebind).toMatchObject({ name: "AbortError" });
+  expect(connection.calls).not.toContain("close acp-2");
+  expect(connection.prompts).toHaveLength(2);
+  removal.resolve();
+  await tick();
+  await layer.close();
+});
+
+test("a failed tombstone removal cannot authorize another replacement turn", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, string>();
+  const removal = deferred<void>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { await removal.promise; stored.delete(id); },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[1]!.response.resolve(result); await next;
+  removal.reject(new Error("storage"));
+  await tick();
+  expect(await layer.run(request("a"), observer(), signal()).catch((error: unknown) => error)).toMatchObject({ name: "AbortError" });
+  expect(connection.prompts).toHaveLength(2);
+  await layer.close();
+});
+
+test("a replacement continues while the real store's previous removal is pending", async () => {
+  const values = new Map<string, unknown>();
+  const removal = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { await removal.promise; values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  for (let index = 1; index <= 2; index++) {
+    const turn = layer.run(request("a"), observer(), signal());
+    await tick();
+    expect(connection.prompts[index]?.input.sessionId).toBe("acp-2");
+    connection.prompts[index]!.response.resolve(result);
+    await turn;
+  }
+  removal.resolve();
+  await tick();
+  await layer.close();
+});
+
+test("a pending replacement stops when its connection generation changes", async () => {
+  const values = new Map<string, unknown>();
+  const removal = deferred<void>();
+  const storage: PluginContext["storage"] = {
+    async get(key) { return values.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { values.set(key, value); },
+    async remove(key) { await removal.promise; values.delete(key); },
+  };
+  const connection = new FakeConnection();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store: createConversationStore(storage, "/repo"),
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  const next = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[1]!.response.resolve(result); await next;
+  await noteConnection(storage, "removed");
+  const third = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  await tick();
+  connection.prompts[2]?.response.resolve(result);
+  expect(await third).toMatchObject({ name: "AbortError" });
+  expect(connection.prompts).toHaveLength(2);
+  removal.resolve();
+  await tick();
+  await layer.close();
 });
 
 test("a failed model switch preserves the previous model for the next turn", async () => {
@@ -961,6 +1717,20 @@ test("permission signal aborts when a prompt finishes and when the agent withdra
   pending.reject(new Error("late"));
 });
 
+test("a model timeout before the first prompt leaves the resumed conversation empty", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  connections[0]!.setModel = async () => { throw new AgentFailure("unresponsive", "timeout"); };
+  await expect(layer.run(request("a", "other"), observer(), signal())).rejects.toThrow("timeout");
+  const seen = observer();
+  const next = layer.run(request("a"), seen, signal());
+  await tick();
+  expect(seen.states).toEqual(["fresh"]);
+  connections[1]!.prompts[0]!.response.resolve(result);
+  await next;
+  await layer.close();
+});
+
 test("unresponsive model switch retires the connection and retries after resume", async () => {
   const { layer, connections } = setup();
   const first = layer.run(request("a"), observer(), signal());
@@ -975,6 +1745,42 @@ test("unresponsive model switch retires the connection and retries after resume"
   expect(connections[1]!.calls).toContain("resume acp-1");
   expect(connections[1]!.calls).toContain("model acp-1 other");
   connections[1]!.prompts[0]!.response.resolve(result); await next;
+});
+
+test("replacement waits for a retired connection to close", async () => {
+  const { layer, connections } = setup();
+  const first = layer.run(request("a"), observer(), signal());
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  await first;
+  const closing = deferred<void>();
+  connections[0]!.close = () => closing.promise;
+  connections[0]!.setModel = async () => { throw new AgentFailure("unresponsive", "timeout"); };
+  await expect(layer.run(request("a", "other"), observer(), signal())).rejects.toThrow("timeout");
+  const next = layer.run(request("a"), observer(), signal());
+  await tick();
+  expect(connections).toHaveLength(1);
+  closing.resolve();
+  await tick();
+  expect(connections).toHaveLength(2);
+  connections[1]!.prompts[0]!.response.resolve(result);
+  await next;
+  await layer.close();
+});
+
+test("the same connection is closed once when shutdown and exit overlap", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  const pending = deferred<void>();
+  let closes = 0;
+  connection.close = () => { closes++; return pending.promise; };
+  const closing = layer.close();
+  connection.exit.resolve();
+  await tick();
+  expect(closes).toBe(1);
+  pending.resolve();
+  await closing;
 });
 
 test("unresponsive opening retires the connection before retry", async () => {
@@ -1086,7 +1892,7 @@ test("abort during a successful beforePrompt prevents prompt", async () => {
   expect(connections[0]!.prompts).toHaveLength(0);
 });
 
-test("delivery gate rejection leaves the conversation usable", async () => {
+test("delivery gate rejection leaves the same conversation usable but still empty", async () => {
   const { layer, connections } = setup();
   const failure = new Error("storage");
   const first = layer.run(request("a"), { ...observer(), beforePrompt: async () => { throw failure; } }, signal()).catch((error: unknown) => error);
@@ -1094,7 +1900,8 @@ test("delivery gate rejection leaves the conversation usable", async () => {
   const second = layer.run(request("a"), nextObserver, signal());
   expect(await first).toBe(failure);
   await tick();
-  expect(nextObserver.states).toEqual(["continued"]);
+  expect(nextObserver.states).toEqual(["fresh"]);
+  expect(connections[0]!.calls.filter((call) => call.startsWith("new "))).toHaveLength(1);
   expect(connections[0]!.prompts).toHaveLength(1);
   connections[0]!.prompts[0]!.response.resolve(result);
   await second;

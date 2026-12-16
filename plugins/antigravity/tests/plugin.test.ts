@@ -10,7 +10,7 @@ import { AUTH_REQUIRED_HINT, EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/a
 import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
 import type { ModelInfo } from "../src/plugin/host.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../src/plugin/context-window.js";
-import { AGENT_HEADER, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
+import { AGENT_HEADER, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
 import { createPlugin, type PluginRuntime } from "../src/plugin/setup.js";
 import { DeliveryNotRecorded, type AgentModel } from "../src/plugin/types.js";
 import { createFakeContext, type FakeContext, type SessionHookInput } from "./support/fake-context.js";
@@ -72,6 +72,7 @@ let cleanups: Cleanup[];
 
 beforeEach(async () => {
   Reflect.deleteProperty(globalThis, Symbol.for("openchamber.antigravity.provider-connection"));
+  Reflect.deleteProperty(globalThis, Symbol.for("openchamber.antigravity.conversation-storage-lock"));
   dir = await mkdtemp(join(tmpdir(), "antigravity-plugin-"));
   cleanups = [];
 });
@@ -706,6 +707,96 @@ test("a session that never submitted a prompt sends nothing, even with a stored 
   expect(await readRecords(logPath)).toEqual([]);
 });
 
+test("switching from plan to build on the same model continues the existing conversation", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "plan-user");
+  const planMessages: Messages = [requestMessage("plan-user", "user", "make a plan")];
+  fake.setStoredRecords(SESSION_ID, [{ type: "user", id: "plan-user", text: "make a plan" }]);
+  const planContext = await fake.fireSession("context", { ...request(planMessages), agent: "plan", tools: {} });
+  const planToken = planContext.options[INPUT_OPTION];
+  if (typeof planToken !== "string") throw new Error("The plan context did not offer an input token");
+  const planRequest = await fake.fireSession("model.request", {
+    sessionID: SESSION_ID, agent: "plan", model: MODEL_REF, kind: "primary", headers: { [SESSION_HEADER]: SESSION_ID },
+  });
+  await runTurn(model, { headers: planRequest.headers, providerOptions: inputOptions(planToken) }, userPrompt("make a plan"));
+
+  await submitPrompt(fake, "build-user");
+  const records = [
+    { type: "user", id: "plan-user", text: "make a plan" },
+    { type: "assistant", id: "plan-reply", agent: "plan", model: MODEL_REF, finish: "stop", content: [{ type: "text", text: "visible plan" }] },
+    { type: "user", id: "build-user", text: "implement it" },
+  ];
+  const messages: Messages = [
+    requestMessage("plan-user", "user", "make a plan"),
+    requestMessage("plan-reply", "assistant", "visible plan"),
+    requestMessage("build-user", "user", "implement it"),
+  ];
+  const parts = await runTurn(model, await offerTurn(fake, records, messages), [
+    { role: "assistant", content: [{ type: "text", text: "visible plan" }] },
+    ...userPrompt("implement it"),
+  ]);
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]?.params.sessionId).toBe(prompts[0]?.params.sessionId);
+  expect(textOf(parts)).not.toContain(FRESH_NOTICE);
+  expect(textOf(parts)).toContain("echo: implement it");
+});
+
+test.each([
+  ["advertised embedded context", "embedded-context", true, true],
+  ["no embedded context capability", undefined, true, false],
+  ["different original directory", "embedded-context", false, false],
+  ["filtered plan", "embedded-context", true, false],
+] as const)("a fork upgrade with %s preserves the context boundary", async (_description, agentMode, sameDirectory, includePlan) => {
+  const { fake, logPath } = await start({ cache: CACHE, ...(agentMode ? { agentMode } : {}) });
+  const model = await openModel(fake);
+  const plan = "VISIBLE PLAN: update the parser, then test it";
+  const approval = "APPROVED: implement the plan";
+  const records = [
+    { type: "user", id: "old-user-id", text: "HISTORIC USER INPUT" },
+    {
+      type: "assistant", id: "old-assistant-id", agent: "plan", model: MODEL_REF,
+      metadata: { acpBackend: "antigravity" },
+      native: { acpBackend: "antigravity", acp: { openCodeSessionID: FORK_SESSION_ID, cwd: sameDirectory ? dir : join(dir, "other"), cursor: "old-assistant-id", sessionId: "external-private-id", legacy: false } },
+      finish: "stop",
+      content: [
+        { type: "text", text: plan },
+        { type: "reasoning", text: "PRIVATE REASONING" },
+        { type: "tool-call", input: { command: "PRIVATE TOOL ARGUMENT" } },
+      ],
+    },
+    { type: "user", id: "approval-id", text: approval },
+  ];
+  const messages: Messages = [
+    requestMessage("old-user-id", "user", "HISTORIC USER INPUT"),
+    requestMessage("old-assistant-id", "assistant", _description === "filtered plan" ? "redacted" : plan),
+    requestMessage("approval-id", "user", approval),
+  ];
+  await submitPrompt(fake, "approval-id", FORK_SESSION_ID);
+  const parts = await runTurn(model, await offerTurn(fake, records, messages, FORK_SESSION_ID), [
+    { role: "assistant", content: [{ type: "text", text: plan }] },
+    ...userPrompt(approval),
+  ]);
+  const log = await readRecords(logPath);
+  const prompt = promptRecord(log)?.params.prompt as { type: string; text?: string; resource?: { text?: string } }[];
+  const sent = JSON.stringify(prompt);
+  expect(prompt.filter((part) => part.type === "text").map((part) => part.text)).toEqual([approval]);
+  for (const forbidden of ["HISTORIC USER INPUT", "PRIVATE REASONING", "PRIVATE TOOL ARGUMENT", "old-user-id", "old-assistant-id", "external-private-id", FORK_SESSION_ID]) {
+    expect(sent).not.toContain(forbidden);
+  }
+  expect(log.some((record) => record.method === "session/resume" && record.params.sessionId === "external-private-id")).toBe(false);
+  const resources = prompt.filter((part) => part.type === "resource");
+  if (includePlan) {
+    expect(textOf(parts)).not.toContain(FRESH_NOTICE);
+    expect(resources).toHaveLength(1);
+    expect(resources[0]?.resource?.text).toBe(plan);
+  } else {
+    expect(resources).toEqual([]);
+    expect(textOf(parts)).toContain(FRESH_NOTICE);
+  }
+});
+
 test("input from a turn that failed before the agent was prompted is sent with the next message", async () => {
   const binary: BinaryState = { present: false };
   const { fake, logPath } = await start({ cache: CACHE, binary });
@@ -832,6 +923,45 @@ test("the title is the first submitted prompt, falling back to OpenCode's wrappe
   fake.failContextReads(true);
   const fallback = await fake.fireSession("title", request(wrapper));
   expect(fallback.result).toBe("Wrapper text");
+});
+
+test("a removed provider connection does not interrupt new CLI conversations on every model refresh", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, removedConnection: true });
+  const model = await openModel(fake);
+  await waitFor(() => fake.storage.has("conversationGeneration"), "the old account to be retired");
+  for (const text of ["first", "second"]) await runTurn(model, await submit(fake, text), userPrompt(text));
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]?.params.sessionId).toBe(prompts[0]?.params.sessionId);
+});
+
+test("a stalled deletion does not delay another session's move", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await runTurn(model, await submit(fake, "first"), userPrompt("first"));
+  let release!: () => void;
+  fake.holdRemoves("conversation:blocked", new Promise<void>(resolve => { release = resolve; }));
+  try {
+    fake.emitEvent({ type: "session.deleted", data: { sessionID: "blocked" } });
+    fake.emitEvent({ type: "session.moved", data: { sessionID: SESSION_ID, location: { directory: join(dir, "other") } } });
+    await waitFor(() => !fake.storage.has(CONVERSATION_KEY), "another session to retire");
+  } finally {
+    release();
+  }
+});
+
+test("moving away and back without sending in between retires the original conversation", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  await runTurn(model, await submit(fake, "first"), userPrompt("first"));
+  expect(fake.subscriptions).toContain("session.deleted,session.moved");
+  fake.emitEvent({ type: "session.moved", data: { sessionID: SESSION_ID, location: { directory: join(dir, "other") } } });
+  await waitFor(() => !fake.storage.has(CONVERSATION_KEY), "the previous binding to be retired");
+  fake.emitEvent({ type: "session.moved", data: { sessionID: SESSION_ID, location: { directory: dir } } });
+  await runTurn(model, await submit(fake, "second"), userPrompt("second"));
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  expect(prompts[1]?.params.sessionId).not.toBe(prompts[0]?.params.sessionId);
 });
 
 test("deleting a session closes its agent conversation and forgets it", async () => {

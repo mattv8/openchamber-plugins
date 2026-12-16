@@ -277,10 +277,13 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
     clientInfo: { name: "openchamber-antigravity", version: options.clientVersion },
   }));
   const images = initialized.agentCapabilities?.promptCapabilities?.image === true;
+  const supportsEmbeddedContext = initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true;
   const sessions = initialized.agentCapabilities?.sessionCapabilities;
   const supportsHttp = initialized.agentCapabilities?.mcpCapabilities?.http === true;
   return {
     supportsHttp,
+    supportsEmbeddedContext,
+    supportsResume: Boolean(sessions?.resume),
     canRebind: supportsHttp && Boolean(sessions?.resume && sessions.close),
     advertisedMode: (sessionId) => selectors.get(sessionId)?.advertised === true,
     closed,
@@ -313,7 +316,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       pendingPrompts.delete(sessionId);
       await call(agent.request("session/close", { sessionId }));
     },
-    prompt: async ({ sessionId, parts, onUpdate, signal }) => {
+    prompt: async ({ sessionId, parts, previousPlan, onUpdate, signal }) => {
       let contextTokens: number | undefined;
       let contextWindow: number | undefined;
       const listener = (update: SessionUpdate): void => {
@@ -330,7 +333,11 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       const cancel = (): void => { void agent.notify("session/cancel", { sessionId }).catch(() => {}); };
       signal.addEventListener("abort", cancel, { once: true });
       try {
-        const pending = call(agent.request("session/prompt", { sessionId, prompt: parts.map((part) => toContent(part, images)) }), false);
+        const prompt = parts.map((part) => toContent(part, images));
+        if (supportsEmbeddedContext && previousPlan) {
+          prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: previousPlan } });
+        }
+        const pending = call(agent.request("session/prompt", { sessionId, prompt }), false);
         if (signal.aborted) cancel();
         const result = await Promise.race([pending, abandoned]);
         const output = result.usage?.outputTokens;

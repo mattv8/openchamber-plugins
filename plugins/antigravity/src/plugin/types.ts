@@ -39,6 +39,7 @@ export interface PageAnswer {
 }
 /** What the user submitted for one request: the parts to send and the stored ids of the messages they came from. */
 export interface SubmittedInput {
+  readonly previousPlan?: string;
   readonly parts: readonly PromptPart[];
   readonly messageIDs: readonly string[];
   readonly pages?: readonly { readonly answer: PageAnswer; readonly partIndex: number }[];
@@ -78,7 +79,9 @@ export class AgentFailure extends Error {
  * its pending prompt, so an abandoned turn leaves nothing behind.
  */
 export interface AgentConnection {
+  readonly supportsEmbeddedContext?: boolean;
   readonly supportsHttp?: boolean;
+  readonly supportsResume?: boolean;
   readonly canRebind?: boolean;
   advertisedMode?(sessionId: string): boolean;
   readonly closed: Promise<void>;
@@ -87,7 +90,7 @@ export interface AgentConnection {
   selectMode?(sessionId: string, agent: string, readOnly: boolean): Promise<void>;
   setModel(sessionId: string, modelId: string): Promise<void>;
   closeSession(sessionId: string, reason?: "rebind"): Promise<void>;
-  prompt(input: { sessionId: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
+  prompt(input: { sessionId: string; previousPlan?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
   close(): Promise<void>;
 }
 export interface PermissionCheck {
@@ -111,9 +114,15 @@ export interface ConversationStore {
   get(sessionID: string): Promise<string | undefined>;
   set(sessionID: string, acpSessionId: string): Promise<void>;
   remove(sessionID: string): Promise<void>;
+  revision?(sessionID: string): Promise<string | undefined>;
+  accountGeneration?(): Promise<string | undefined>;
+  removeIfRevision?(sessionID: string, revision: string | undefined): Promise<boolean>;
+  setIfRevision?(input: { sessionID: string; sessionId: string; revision: string | undefined; valid: () => boolean }): Promise<boolean>;
+  setIfVacant?(input: { sessionID: string; sessionId: string; revision: string | undefined; valid: () => boolean }): Promise<boolean>;
 }
 export type ConversationState = "continued" | "resumed" | "fresh";
 export interface TurnRequest {
+  readonly previousPlan?: string;
   readonly native?: {
     readonly tools: readonly LanguageModelV3FunctionTool[];
     readonly emit: (part: LanguageModelV3StreamPart) => void;
@@ -125,7 +134,7 @@ export interface TurnRequest {
   readonly prompt: readonly PromptPart[];
 }
 export interface TurnObserver {
-  onConversation(state: ConversationState): void;
+  onConversation(state: ConversationState, includesPlan?: boolean): void;
   onUpdate(update: AgentUpdate): void;
   /**
    * Awaited once, after the model is set and immediately before the prompt is handed to the agent.

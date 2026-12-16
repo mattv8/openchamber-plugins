@@ -1,5 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { createProviderConnection } from "../src/plugin/provider-connection.js";
+import { createConversationStore } from "../src/plugin/conversation-store.js";
 import { createFakeContext } from "./support/fake-context.js";
 import type { ConnectionInfo, PluginContext } from "../src/plugin/host.js";
 
@@ -76,6 +77,46 @@ test("connects once, records existing connections and respects a removed account
   await third.register();
   await third.signedIn();
   expect(removed.fake.integration.connections).toHaveLength(0);
+});
+
+test("detecting a removed connection invalidates earlier conversations once, including legacy IDs", async () => {
+  const { fake, make } = setup({ providerConnected: true });
+  const store = createConversationStore(fake.context.storage, "/project");
+  await store.set("session", "old");
+  await fake.context.storage.set("conversation:legacy", "unbound");
+  const connection = make();
+  await connection.register();
+  await connection.signedIn();
+  expect(await store.get("session")).toBeUndefined();
+  expect(await store.get("legacy")).toBeUndefined();
+  await store.set("session", "new");
+  await connection.signedIn();
+  expect(await store.get("session")).toBe("new");
+  await connection.signInNeeded("Sign in again");
+  expect(await store.get("session")).toBeUndefined();
+});
+
+test("a stalled invalidation blocks reuse but not provider status or another project's sign-in", async () => {
+  const { fake, make } = setup({ providerConnected: true });
+  const store = createConversationStore(fake.context.storage, "/project");
+  await store.set("session", "old");
+  const gate = barrier();
+  fake.holdWrites("conversationGeneration", gate.until, gate.enter);
+  const connection = make();
+  await connection.register();
+  const pending = connection.signedIn();
+  await gate.entered;
+  try {
+    const other = setup();
+    const peer = other.make();
+    await peer.register();
+    const ready = Promise.all([peer.signedIn(), connection.signInNeeded("Sign in")]);
+    expect(await Promise.race([ready.then(() => true), new Promise((resolve) => setTimeout(() => resolve(false), 150))])).toBe(true);
+    await expect(store.get("session")).rejects.toThrow("connection");
+  } finally {
+    gate.release();
+    await pending;
+  }
 });
 
 test("serializes simultaneous sign-in across plugin instances", async () => {

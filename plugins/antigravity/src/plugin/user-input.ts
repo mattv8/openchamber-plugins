@@ -4,6 +4,7 @@ import type { PageAnswer, PromptPart, SubmittedInput } from "./types.js";
 
 /** The fields of a request message that the plugin reads. */
 export interface RequestMessage {
+  readonly content?: readonly unknown[];
   readonly id?: string;
   readonly role: string;
 }
@@ -107,6 +108,27 @@ function storedList(storedRecords: unknown): unknown[] | undefined {
   if (Array.isArray(storedRecords)) return storedRecords;
   if (isRecord(storedRecords) && Array.isArray(storedRecords.data)) return storedRecords.data;
   return undefined;
+}
+
+// A fork checkpoint can identify visible text in this session. It cannot authorize resuming an ACP ID.
+export function previousPlan(stored: unknown, messages: readonly RequestMessage[], location: { sessionID: string; directory: string }): string | undefined {
+  const reply = storedList(stored)?.slice().reverse().find((item) => isRecord(item) && item.type === "assistant");
+  if (!isRecord(reply) || reply.agent !== "plan" || reply.finish !== "stop" || reply.error) return;
+  if (!isRecord(reply.model) || reply.model.providerID !== "antigravity" || !Array.isArray(reply.content)) return;
+  const last = messages.slice().reverse().find((message) => message.role === "assistant");
+  if (!last?.id || last.id !== reply.id) return;
+  const native = reply.native;
+  if (!isRecord(native) || native.acpBackend !== "antigravity" || !isRecord(native.acp)) return;
+  const checkpoint = native.acp;
+  if (checkpoint.openCodeSessionID !== location.sessionID || checkpoint.cwd !== location.directory ||
+      checkpoint.cursor !== reply.id || checkpoint.accountKey !== undefined) return;
+  const visibleText = (parts: readonly unknown[]) => parts.flatMap((part: unknown) =>
+    isRecord(part) && part.type === "text" && typeof part.text === "string" ? [part.text] : [],
+  ).join("\n\n");
+  const text = visibleText(reply.content);
+  if (!Array.isArray(last.content) || visibleText(last.content) !== text) return;
+  // Never truncate an implementation plan: the omitted section may contain its constraints.
+  return text.trim() && Buffer.byteLength(text) <= 128 * 1024 ? text : undefined;
 }
 
 function parseRecord(value: unknown): StoredRecord | undefined {
