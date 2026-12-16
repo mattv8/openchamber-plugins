@@ -107,6 +107,7 @@ export const antigravityScenario: HostScenario = {
       OPENCODE_ANTIGRAVITY_PATH: resolve(import.meta.dir, '../../plugins/antigravity/tests/fixtures/fake-agent.ts'),
       FAKE_AGY_LOG: logPath(root),
       FAKE_AGY_STATE: join(root, 'fake-agent-state.json'),
+      FAKE_AGY_MODE: 'embedded-context',
     };
   },
   async prepareFixture(root) {
@@ -315,8 +316,43 @@ export const antigravityScenario: HostScenario = {
         await saveHandoff();
       }
     });
+    await check('return to Antigravity with provider history', async () => {
+      await page.locator('main').getByRole('button', { name: /Big Pickle|Antigravity|Gemini|Claude|Orchestrator/ }).last().click({ timeout: 60_000 });
+      await page.getByRole('combobox', { name: 'Search models' }).fill('antigravity');
+      await page.getByRole('option', { name: /^Gemini 4 Neon/ }).last().click({ timeout: 60_000 });
+      const before = (await records(root)).filter((entry) => entry.method === 'session/prompt').length;
+      const prompt = '[return] continue this conversation';
+      await send(prompt);
+      await page.getByText(`echo: ${prompt}`, { exact: false }).waitFor({ timeout: 60_000 });
+      const afterReturn = (await records(root)).filter((entry) => entry.method === 'session/prompt').slice(before);
+      if (afterReturn.length !== 1 || !Array.isArray(afterReturn[0]?.params.prompt)) throw new Error('Expected one return prompt');
+      const parts = afterReturn[0].params.prompt as Array<{ type?: string; text?: string; resource?: { uri?: string; text?: string } }>;
+      const history = parts.filter((part) => part.type === 'resource' && part.resource?.uri === 'openchamber://context/conversation-history.json');
+      if (history.length !== 1 || parts.filter((part) => part.type === 'resource').length !== 1) throw new Error(`Expected one history resource: ${JSON.stringify(parts)}`);
+      const historyText = history[0]?.resource?.text;
+      if (typeof historyText !== 'string') throw new Error('History resource has no text');
+      JSON.parse(historyText);
+      if (!historyText.includes('[handoff] what did you run?') || !historyText.includes('Handoff reply')) throw new Error('History lacks the handoff user message or reply');
+      if (historyText.includes(prompt) || parts.filter((part) => part.type === 'text' && part.text === prompt).length !== 1 || parts.filter((part) => part.type === 'text').length !== 1) throw new Error('Return request must occur once as text only');
+
+      const next = '[return] next unchanged turn';
+      await send(next);
+      await page.getByText(`echo: ${next}`, { exact: false }).waitFor({ timeout: 60_000 });
+      const afterNext = (await records(root)).filter((entry) => entry.method === 'session/prompt').slice(before + 1);
+      const nextParts = afterNext[0]?.params.prompt;
+      if (afterNext.length !== 1 || !Array.isArray(nextParts) || nextParts.length !== 1 || nextParts[0]?.type !== 'text' || nextParts[0]?.text !== next || Object.keys(nextParts[0]).length !== 2) throw new Error('Unchanged turn must contain only its text');
+    });
     await check('handoff compaction', async () => {
       if (!handoff || !sessionId) throw new Error('Handoff server or session is unavailable');
+      await page.locator('main').getByRole('button', { name: /Big Pickle|Antigravity|Gemini|Claude|Orchestrator/ }).last().click({ timeout: 60_000 });
+      await page.getByRole('combobox', { name: 'Search models' }).fill('Handoff');
+      await page.getByRole('option', { name: /^Claude Handoff/ }).last().click({ timeout: 60_000 });
+      const requestsBeforeTurn = messageRequests().length;
+      await send('[handoff] prepare compaction');
+      const deadlineForTurn = Date.now() + 60_000;
+      while (messageRequests().length === requestsBeforeTurn && Date.now() < deadlineForTurn) await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
+      if (messageRequests().length === requestsBeforeTurn) throw new Error('Compaction provider turn did not reach the provider');
+      await page.getByText('Handoff reply', { exact: false }).nth(1).waitFor({ timeout: 60_000 });
       const count = messageRequests().length;
       const compactions = async () => {
         const response = await page.request.get(new URL(`/api/session/${encodeURIComponent(sessionId)}/message?type=compaction&directory=${encodeURIComponent(fixture)}`, page.url()).toString());
@@ -404,8 +440,9 @@ export const antigravityScenario: HostScenario = {
       const startups = entries.filter((entry) => entry.method === 'startup');
       if (!startups.length || startups.some((entry) => JSON.stringify(entry.params.argv) !== '["acp"]')) throw new Error('startup argv did not equal ["acp"]');
       const prompts = entries.filter((entry) => entry.method === 'session/prompt').map((entry) => entry.params.prompt);
-      const expected = ['[tool] read it', '[permission:execute] run it', '[agy-read:../outside/info.txt] read outside', '[agy-run:cd ../outside && ls] list outside', "[agy-run:echo 'unterminated] check quoting", '[agy-run:rm -rf build] clean up', 'Leave the build folder alone.'];
+      const expected = ['[tool] read it', '[permission:execute] run it', '[agy-read:../outside/info.txt] read outside', '[agy-run:cd ../outside && ls] list outside', "[agy-run:echo 'unterminated] check quoting", '[agy-run:rm -rf build] clean up', 'Leave the build folder alone.', '[return] continue this conversation', '[return] next unchanged turn'];
       const matches = prompts.length === expected.length && prompts.every((prompt, index) => {
+        if (expected[index] === '[return] continue this conversation') return Array.isArray(prompt);
         if (!Array.isArray(prompt) || prompt.length !== 1) return false;
         const part: unknown = prompt[0];
         if (!part || typeof part !== 'object' || Array.isArray(part)) return false;
