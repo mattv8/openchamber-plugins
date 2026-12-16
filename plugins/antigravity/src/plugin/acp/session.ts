@@ -76,6 +76,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   const generations = new Map<string, number>();
   const tombstones = new Map<string, Promise<void>>();
   const retirements = new Map<string, Promise<void>>();
+  const retiringConversations = new Map<string, { conversation: Conversation; closed: boolean }>();
   const invalidations = new Map<string, Set<() => void>>();
   const writes = new Map<string, Set<Promise<void>>>();
   const drains = new Map<string, Promise<void>>();
@@ -87,7 +88,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   const deadline = timing.cancelDeadlineMs ?? DEFAULT_CANCEL_DEADLINE_MS;
 
   function maybeRetire() {
-    if (!retireWhenIdle || work || conversations.size || queues.size || !connected || !connecting || uncertainConnections.has(connected)) return;
+    if (!retireWhenIdle || work || conversations.size || retiringConversations.size || queues.size || !connected || !connecting || uncertainConnections.has(connected)) return;
     retireWhenIdle = false;
     void forget(connecting);
   }
@@ -755,19 +756,23 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         for (const invalidate of invalidations.get(sessionID) ?? []) invalidate();
         invalidations.delete(sessionID);
         queues.delete(sessionID);
-        const conversation = conversations.get(sessionID);
+        let conversation = conversations.get(sessionID);
         conversations.delete(sessionID);
+        if (conversation) retiringConversations.set(sessionID, { conversation, closed: false });
         if (conversation?.active) stopTurn(conversation.active);
-        await previousRetirement;
+        await previousRetirement?.catch(() => {});
+        const retirement = retiringConversations.get(sessionID);
+        conversation ??= retirement?.conversation;
         await Promise.allSettled([...(writes.get(sessionID) ?? [])]);
         const retiredRevision = await conversationRevision(options.store, sessionID);
         const retiredID = await options.store.get(sessionID);
         if (conversation?.bridge) await closeBridge(conversation.bridge);
         let failure: unknown;
-        let sessionClosed = false;
-        if (conversation) {
+        let sessionClosed = retirement?.closed ?? false;
+        if (conversation && !sessionClosed) {
           try {
             sessionClosed = await closeSession(conversation.connection, conversation.sessionId);
+            if (retirement) retirement.closed = sessionClosed;
           } catch (error) {
             failure = error;
           }
@@ -779,6 +784,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         }
         if (conversation) retireWhenIdle = sessionClosed;
         if (failure !== undefined) throw failure;
+        if (retiringConversations.get(sessionID) === retirement) retiringConversations.delete(sessionID);
       })());
       void result.then(
         () => {
