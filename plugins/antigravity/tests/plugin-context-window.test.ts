@@ -54,7 +54,9 @@ let messageNumber = 0;
 async function turn(fake: FakeContext, model: LanguageModelV3, text: string, sessionID = "session", beforeStream?: () => void) {
   const id = `message-${++messageNumber}`;
   const messages = [{ id, role: "user" as const, content: [{ type: "text", text }] }];
-  fake.setStoredRecords(sessionID, [{ id, type: "user", text }]);
+  const prior = await fake.context.session.context({ sessionID });
+  const records = [...(Array.isArray(prior) ? prior : []), { id, type: "user", text }];
+  fake.setStoredRecords(sessionID, records);
   await fake.fireSession("prompt", { sessionID, messageID: id });
   const context = await fake.fireSession("context", { sessionID, model: modelRef, system: [], messages, options: {}, agent: "build", tools: {} });
   const headers = await fake.fireSession("model.request", { sessionID, model: modelRef, agent: "build", kind: "primary", headers: { [SESSION_HEADER]: sessionID } });
@@ -69,6 +71,11 @@ async function turn(fake: FakeContext, model: LanguageModelV3, text: string, ses
   for await (const part of stream) parts.push(part);
   const finish = parts.find((part) => part.type === "finish");
   if (!finish) throw new Error("Missing finish");
+  const reply = parts.flatMap(part => part.type === "text-delta" ? [part.delta] : []).join("");
+  fake.setStoredRecords(sessionID, [...records, {
+    id: `reply-${id}`, type: "assistant", model: modelRef, finish: "stop", native: finish.providerMetadata?.antigravity,
+    content: [{ type: "text", text: reply }],
+  }]);
   return finish.usage.inputTokens.total;
 }
 
@@ -132,6 +139,7 @@ test("a first turn without usage is measured and deletion forgets the previous r
   expect(await turn(fake, model, "[no-usage]")).toBe(1);
   expect(await turn(fake, model, "[usage:5000/1000000]")).toBe(5000);
   fake.emitEvent({ type: "session.deleted", data: { sessionID: "session" } });
+  fake.setStoredRecords("session", []);
   await new Promise((resolve) => setTimeout(resolve, 20));
   expect(await turn(fake, model, "[no-usage]")).toBe(1);
 });

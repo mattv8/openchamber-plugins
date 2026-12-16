@@ -39,6 +39,7 @@ export interface PageAnswer {
 }
 /** What the user submitted for one request: the parts to send and the stored ids of the messages they came from. */
 export interface SubmittedInput {
+  readonly continuity?: Continuity;
   readonly previousPlan?: string;
   readonly parts: readonly PromptPart[];
   readonly messageIDs: readonly string[];
@@ -90,7 +91,7 @@ export interface AgentConnection {
   selectMode?(sessionId: string, agent: string, readOnly: boolean): Promise<void>;
   setModel(sessionId: string, modelId: string): Promise<void>;
   closeSession(sessionId: string, reason?: "rebind"): Promise<void>;
-  prompt(input: { sessionId: string; previousPlan?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
+  prompt(input: { sessionId: string; previousPlan?: string; history?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
   close(): Promise<void>;
 }
 export interface PermissionCheck {
@@ -121,7 +122,15 @@ export interface ConversationStore {
   setIfVacant?(input: { sessionID: string; sessionId: string; revision: string | undefined; valid: () => boolean }): Promise<boolean>;
 }
 export type ConversationState = "continued" | "resumed" | "fresh";
+export interface Continuity {
+  readonly marker: string;
+  prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean }): Promise<{
+    history: string | undefined;
+    reserve(): Promise<() => Promise<void>>;
+  }>;
+}
 export interface TurnRequest {
+  readonly continuity?: Continuity;
   readonly previousPlan?: string;
   readonly native?: {
     readonly tools: readonly LanguageModelV3FunctionTool[];

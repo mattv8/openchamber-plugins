@@ -4,7 +4,8 @@ import { createSessionLayer } from "./acp/session.js";
 import { protectBridgedPages } from "./bridged-pages.js";
 import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
 import { createConversationStore } from "./conversation-store.js";
-import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
+import { continuity, forgetCheckpoint } from "./continuity/turn.js";
+import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, fillLimit, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
 import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
 import { handoff } from "./handoff.js";
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
@@ -15,7 +16,7 @@ import { allowsTodos, isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
-import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, previousPlan, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
+import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, previousPlan, storedList, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const PLUGIN_ID = "openchamber.antigravity";
@@ -159,7 +160,7 @@ async function storedRecords(ctx: PluginContext, sessionID: string): Promise<unk
   }
 }
 
-async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: string, messages: readonly RequestMessage[]): Promise<SubmittedInput | undefined> {
+async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: string, messages: readonly RequestMessage[], remaining: number): Promise<SubmittedInput | undefined> {
   let pending: readonly string[];
   try {
     await outbox.track(sessionID);
@@ -169,9 +170,12 @@ async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: strin
   }
   const records = await storedRecords(ctx, sessionID);
   const input = submittedInput(messages, records, pending, pageCandidates(messages, records));
-  if (!input?.messageIDs.length) return input;
+  if (!input?.parts.length) return input;
   const plan = previousPlan(records, messages, { sessionID, directory: ctx.location.directory });
-  return plan ? { ...input, previousPlan: plan } : input;
+  return {
+    ...input, ...(plan && input.messageIDs.length ? { previousPlan: plan } : {}),
+    continuity: continuity(ctx, { sessionID, input, records: storedList(records) ?? [], messages, remaining }),
+  };
 }
 
 // The ids leave the outbox only here, durably, once the agent is about to be prompted. A failed write stops the turn.
@@ -222,7 +226,8 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
     })),
     () => ctx.session.hook("context", async (input) => {
       if (!state.owned) return;
-      input.options[INPUT_OPTION] = inputs.registry.offer(input.sessionID, await submittedFor(ctx, inputs.outbox, input.sessionID, input.messages));
+      const remaining = fillLimit(capWindow(state.offeredWindows.values(), undefined)) - (inputs.context.last(input.sessionID) ?? 0);
+      input.options[INPUT_OPTION] = inputs.registry.offer(input.sessionID, await submittedFor(ctx, inputs.outbox, input.sessionID, input.messages, remaining));
     }, HOOK_SCOPE),
     () => ctx.session.hook("title", async (input) => {
       if (state.owned) input.result = localTitle(input.messages, firstSubmittedText(await storedRecords(ctx, input.sessionID)));
@@ -246,22 +251,25 @@ function retiredSessionID(data: unknown, moved: boolean, directory: string): str
   return typeof data.sessionID === "string" ? data.sessionID : undefined;
 }
 
-async function retireSessions(events: AsyncIterator<{ readonly type: string; readonly data: unknown }>, layer: SessionLayer, inputs: InputState, directory: string): Promise<void> {
+async function retireSessions(events: AsyncIterator<{ readonly type: string; readonly data: unknown }>, layer: SessionLayer, inputs: InputState, ctx: PluginContext): Promise<void> {
   for (let next = await events.next(); !next.done; next = await events.next()) {
-    const sessionID = retiredSessionID(next.value.data, next.value.type === SESSION_MOVED, directory);
+    const sessionID = retiredSessionID(next.value.data, next.value.type === SESSION_MOVED, ctx.location.directory);
     if (sessionID === undefined) continue;
     inputs.registry.forget(sessionID);
     inputs.context.forget(sessionID);
     // Each store orders its own work per session. Keep the event feed moving if storage stalls.
     void quietly(() => layer.remove(sessionID));
-    if (next.value.type === SESSION_DELETED) void quietly(() => inputs.outbox.forget(sessionID));
+    if (next.value.type === SESSION_DELETED) {
+      void quietly(() => inputs.outbox.forget(sessionID));
+      void quietly(() => forgetCheckpoint(ctx, sessionID));
+    }
   }
 }
 
 // Returns a stop function that only asks the event feed to finish: cleanup never waits for the removal loop.
 function watchSessions(ctx: PluginContext, layer: SessionLayer, inputs: InputState): () => void {
   const events = ctx.event.subscribe({ types: [SESSION_DELETED, SESSION_MOVED] })[Symbol.asyncIterator]();
-  void retireSessions(events, layer, inputs, ctx.location.directory).catch(() => undefined);
+  void retireSessions(events, layer, inputs, ctx).catch(() => undefined);
   return () => { void quietly(async () => { await events.return?.(); }); };
 }
 

@@ -673,7 +673,7 @@ test("a sent prompt is not sent again, also after a restart over the same storag
   expect(await promptCount(second.logPath)).toBe(1);
 });
 
-test("a revert that brings back a sent prompt sends only the new prompt", async () => {
+test("a revert that removes the confirmed reply cannot reuse stale agent history", async () => {
   const { fake, logPath } = await start({ cache: CACHE });
   const model = await openModel(fake);
   const records = [
@@ -691,12 +691,10 @@ test("a revert that brings back a sent prompt sends only the new prompt", async 
     requestMessage("msg-a", "user", "A-TEXT"),
     requestMessage("msg-c", "user", "C-TEXT"),
   ]);
-  await runTurn(model, reverted, userPrompt("c"));
+  await expect(runTurn(model, reverted, userPrompt("c"))).rejects.toThrow("could not verify");
   const prompts = promptRecords(await readRecords(logPath));
-  expect(prompts).toHaveLength(2);
-  const last = JSON.stringify(prompts[1]?.params);
-  expect(last).toContain("C-TEXT");
-  expect(last).not.toContain("A-TEXT");
+  expect(prompts).toHaveLength(1);
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-c"]);
 });
 
 test("a session that never submitted a prompt sends nothing, even with a stored user record in its slice", async () => {
@@ -706,6 +704,11 @@ test("a session that never submitted a prompt sends nothing, even with a stored 
   noticeOnly(await runTurn(model, turn, userPrompt("FORKED-COPY")));
   expect(await readRecords(logPath)).toEqual([]);
 });
+
+function storedReply(id: string, parts: LanguageModelV3StreamPart[]) {
+  const native = parts.find(part => part.type === "finish")?.providerMetadata?.antigravity;
+  return { id, type: "assistant", model: MODEL_REF, native, finish: "stop", content: [{ type: "text", text: textOf(parts) }] };
+}
 
 test("switching from plan to build on the same model continues the existing conversation", async () => {
   const { fake, logPath } = await start({ cache: CACHE });
@@ -719,17 +722,17 @@ test("switching from plan to build on the same model continues the existing conv
   const planRequest = await fake.fireSession("model.request", {
     sessionID: SESSION_ID, agent: "plan", model: MODEL_REF, kind: "primary", headers: { [SESSION_HEADER]: SESSION_ID },
   });
-  await runTurn(model, { headers: planRequest.headers, providerOptions: inputOptions(planToken) }, userPrompt("make a plan"));
+  const plan = await runTurn(model, { headers: planRequest.headers, providerOptions: inputOptions(planToken) }, userPrompt("make a plan"));
 
   await submitPrompt(fake, "build-user");
   const records = [
     { type: "user", id: "plan-user", text: "make a plan" },
-    { type: "assistant", id: "plan-reply", agent: "plan", model: MODEL_REF, finish: "stop", content: [{ type: "text", text: "visible plan" }] },
+    { ...storedReply("plan-reply", plan), agent: "plan" },
     { type: "user", id: "build-user", text: "implement it" },
   ];
   const messages: Messages = [
     requestMessage("plan-user", "user", "make a plan"),
-    requestMessage("plan-reply", "assistant", "visible plan"),
+    requestMessage("plan-reply", "assistant", textOf(plan)),
     requestMessage("build-user", "user", "implement it"),
   ];
   const parts = await runTurn(model, await offerTurn(fake, records, messages), [
@@ -754,6 +757,7 @@ test.each([
   const plan = "VISIBLE PLAN: update the parser, then test it";
   const approval = "APPROVED: implement the plan";
   const records = [
+    ...(includePlan ? [{ type: "assistant", model: OTHER_MODEL, id: "older", finish: "stop", content: [{ type: "text", text: "earlier" }] }] : []),
     { type: "user", id: "old-user-id", text: "HISTORIC USER INPUT" },
     {
       type: "assistant", id: "old-assistant-id", agent: "plan", model: MODEL_REF,
@@ -846,7 +850,7 @@ test("an overlapping request that is cancelled leaves its message pending, and a
   const model = await openModel(fake);
   const records = [{ id: "msg-a", type: "user", text: "A-TEXT" }, { id: "msg-b", type: "user", text: "B-TEXT" }];
   await submitPrompt(fake, "msg-a");
-  const turnA = await offerTurn(fake, records, [requestMessage("msg-a", "user", "A-TEXT")]);
+  const turnA = await offerTurn(fake, records.slice(0, 1), [requestMessage("msg-a", "user", "A-TEXT")]);
   await submitPrompt(fake, "msg-b");
   const turnB = await offerTurn(fake, records, [requestMessage("msg-b", "user", "B-TEXT")]);
 
@@ -859,11 +863,12 @@ test("an overlapping request that is cancelled leaves its message pending, and a
   const runB = readStream(bStream).catch(() => undefined);
   controller.abort();
   release();
-  expect(textOf(await runA)).toContain("echo: A-TEXT");
+  const replyA = await runA;
+  expect(textOf(replyA)).toContain("echo: A-TEXT");
   await runB;
   expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-b"]);
 
-  const turnBAgain = await offerTurn(fake, records, [requestMessage("msg-b", "user", "B-TEXT")]);
+  const turnBAgain = await offerTurn(fake, [records[0], storedReply("reply-a", replyA), records[1]], [requestMessage("msg-b", "user", "B-TEXT")]);
   expect(textOf(await runTurn(model, turnBAgain, userPrompt("B-TEXT")))).toContain("echo: B-TEXT");
   const prompts = promptRecords(await readRecords(logPath));
   expect(prompts).toHaveLength(2);
@@ -929,7 +934,10 @@ test("a removed provider connection does not interrupt new CLI conversations on 
   const { fake, logPath } = await start({ cache: CACHE, removedConnection: true });
   const model = await openModel(fake);
   await waitFor(() => fake.storage.has("conversationGeneration"), "the old account to be retired");
-  for (const text of ["first", "second"]) await runTurn(model, await submit(fake, text), userPrompt(text));
+  const first = await runTurn(model, await submit(fake, "first"), userPrompt("first"));
+  await submitPrompt(fake, "next");
+  const records = [...submittedTurn("first").records, storedReply("reply", first), { type: "user", id: "next", text: "second" }];
+  await runTurn(model, await offerTurn(fake, records, [requestMessage("next", "user", "second")]), userPrompt("second"));
   const prompts = promptRecords(await readRecords(logPath));
   expect(prompts).toHaveLength(2);
   expect(prompts[1]?.params.sessionId).toBe(prompts[0]?.params.sessionId);
@@ -1088,6 +1096,70 @@ async function servedElsewhere(fake: FakeContext, kind: "primary" | "title", ses
 
 const TWO_RECORDS = [{ id: "msg-a", type: "user", text: "A-TEXT" }, { id: "msg-b", type: "user", text: "B-TEXT" }];
 const TWO_MESSAGES: Messages = [requestMessage("msg-a", "user", "A-TEXT"), requestMessage("msg-b", "user", "B-TEXT")];
+
+test("a stored finish marker anchors just the intervening provider turn across restart", async () => {
+  const first = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(first.fake);
+  await submitPrompt(first.fake, "msg-a");
+  const initial = await offerTurn(first.fake, TWO_RECORDS.slice(0, 1), TWO_MESSAGES.slice(0, 1));
+  const parts = await runTurn(model, initial, userPrompt("A-TEXT"));
+  const finish = parts.find(part => part.type === "finish");
+  expect(finish?.providerMetadata?.antigravity?.turnMarker).toBeString();
+  await first.cleanup?.();
+  const { fake, logPath } = await start({ cache: CACHE, carry: first.fake, existingConnection: true, agentMode: "embedded-context" });
+  const restarted = await openModel(fake);
+  const reply = (id: string, text: string) => ({ id, type: "assistant", finish: "stop", content: [{ type: "text", text }] });
+  const records = [
+    TWO_RECORDS[0],
+    storedReply("msg-aa", parts),
+    TWO_RECORDS[1],
+    { ...reply("msg-bb", "changed decision"), model: OTHER_MODEL },
+    { id: "msg-c", type: "user", text: "continue" },
+  ];
+  const messages: Messages = [
+    requestMessage("msg-a", "user", "A-TEXT"), requestMessage("msg-aa", "assistant", textOf(parts)),
+    requestMessage("msg-b", "user", "B-TEXT"), requestMessage("msg-bb", "assistant", "changed decision"),
+    requestMessage("msg-c", "user", "continue"),
+  ];
+  await submitPrompt(fake, "msg-c");
+  const resumed = await runTurn(restarted, await offerTurn(fake, records, messages), userPrompt("continue"));
+  const sent = JSON.stringify(promptRecords(await readRecords(logPath)).at(-1)?.params.prompt);
+  expect(sent).toContain("changed decision");
+  expect(sent).toContain("B-TEXT");
+  expect(sent).not.toContain("A-TEXT");
+  const again = [
+    ...records, storedReply("msg-cc", resumed), { id: "msg-d", type: "user", text: "new correction" },
+    { ...reply("msg-dd", "latest decision"), model: OTHER_MODEL }, { id: "msg-e", type: "user", text: "continue again" },
+  ];
+  await submitPrompt(fake, "msg-e");
+  const next = await offerTurn(fake, again, [
+    ...messages, requestMessage("msg-cc", "assistant", textOf(resumed)), requestMessage("msg-d", "user", "new correction"),
+    requestMessage("msg-dd", "assistant", "latest decision"), requestMessage("msg-e", "user", "continue again"),
+  ]);
+  await runTurn(restarted, next, userPrompt("continue again"));
+  const last = JSON.stringify(promptRecords(await readRecords(logPath)).at(-1)?.params.prompt);
+  expect(last).toContain("latest decision");
+  expect(last).not.toContain("changed decision");
+});
+
+test.each([true, false])("first use after another provider, embedded context: %s", async supported => {
+  const { fake, logPath } = await start({ cache: CACHE, ...(supported ? { agentMode: "embedded-context" } : {}) });
+  const model = await openModel(fake);
+  const prior = { id: "reply", type: "assistant", model: OTHER_MODEL, finish: "stop", content: [{ type: "text", text: "prior answer" }] };
+  await submitPrompt(fake, "msg-b");
+  const turn = await offerTurn(fake, [TWO_RECORDS[0], prior, TWO_RECORDS[1]], [
+    TWO_MESSAGES[0]!, requestMessage("reply", "assistant", "prior answer"), TWO_MESSAGES[1]!,
+  ]);
+  const run = runTurn(model, turn, userPrompt("B-TEXT"));
+  if (supported) {
+    await run;
+    expect(JSON.stringify(promptRecord(await readRecords(logPath))?.params.prompt)).toContain("prior answer");
+  } else {
+    await expect(run).rejects.toThrow("cannot receive conversation history");
+    expect(await promptCount(logPath)).toBe(0);
+    expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-b"]);
+  }
+});
 
 test("a prompt answered by another provider is not sent after the switch to Antigravity", async () => {
   const { fake, logPath } = await start({ cache: CACHE });
