@@ -131,3 +131,56 @@ test("withdraws a native call when the HTTP client disconnects", async () => {
     await bridge.close();
   }
 });
+
+test("cancellation withdraws only a uniquely identified call in the current turn", async () => {
+  const bridge = await createBridge();
+  const parts: LanguageModelV3StreamPart[] = [];
+  const dispose = bridge.begin({
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    emit: (part) => parts.push(part),
+    signal: new AbortController().signal,
+    ready: () => true,
+  });
+  const header = bridge.server.headers[0]!;
+  const post = (message: object, authenticated = true) => fetch(bridge.server.url, {
+    method: "POST",
+    headers: authenticated ? { [header.name]: header.value } : {},
+    body: JSON.stringify(message),
+  });
+  const call = (id: number) => post({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "example" } });
+  const cancel = (requestId: unknown, authenticated = true) => post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId } }, authenticated);
+  const signal = (index: number) => Object.getOwnPropertyDescriptor(parts[index]!, Symbol.for("@opencode/plugin/tool-withdrawal"))!.value as AbortSignal;
+  try {
+    const first = call(1);
+    while (parts.length < 1) await Bun.sleep(1);
+    const other = call(2);
+    while (parts.length < 2) await Bun.sleep(1);
+    expect((await cancel(1, false)).status).toBe(401);
+    expect(signal(0).aborted).toBe(false);
+    expect((await cancel(1)).status).toBe(202);
+    expect(signal(0).aborted).toBe(true);
+    expect(signal(1).aborted).toBe(false);
+    expect((await (await first).json() as { error?: unknown }).error).toBeDefined();
+    const reused = call(1);
+    while (parts.length < 3) await Bun.sleep(1);
+    expect((await cancel(1)).status).toBe(202);
+    expect(signal(2).aborted).toBe(false);
+    expect((await cancel(null)).status).toBe(202);
+    expect(signal(1).aborted).toBe(false);
+    const duplicate = call(2);
+    while (parts.length < 4) await Bun.sleep(1);
+    expect((await cancel(2)).status).toBe(202);
+    expect(signal(1).aborted).toBe(false);
+    expect(signal(3).aborted).toBe(false);
+    await post({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+    const afterList = call(3);
+    while (parts.length < 5) await Bun.sleep(1);
+    expect((await cancel(3)).status).toBe(202);
+    expect(signal(4).aborted).toBe(false);
+    dispose();
+    await Promise.all([other, reused, duplicate, afterList]);
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
