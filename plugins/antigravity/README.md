@@ -76,11 +76,17 @@ The CLI runs on your computer with its own tools, system prompt and conversation
 
 The CLI's tool calls show as Read, Edit, Delete, Move, Search, Shell, Think, Fetch, Switch Mode and Tool rows, with the file path or command beside the label. A path inside the project is shown relative to it. OpenChamber's header above the rows counts each call as a command.
 
-Earlier messages from before you switched to Antigravity do not reach the CLI. The chat says so once. OpenCode's fork and revert do not reach it. A message sent during a turn does not change that turn; it is delivered with the next request. OpenChamber's own agent tools are unavailable during a turn with this extension's provider. OpenCode's built-in provider offers them through its bridge, as described in "With OpenCode's built-in Antigravity provider".
+Switching from Plan to Build keeps the current conversation. The extension saves the conversation ID with the exact folder where it started. Moving the session to another folder starts a new conversation. Older extension versions saved only the ID, so the first successful resume binds it to the current folder. OpenCode's fork and revert do not rewind the CLI.
 
-When you switch a session from Antigravity to a model from another provider, that model sees each of the CLI's tool calls as text, with the tool, its input and its result.
+If you switch from a built-in Antigravity provider to this extension, Build can attach the last visible Plan reply as a Markdown resource when the CLI supports embedded context. The reply must belong to the same session and folder, match the saved reply and fit within 128 KiB. The extension skips account-specific plans because it cannot verify the CLI account. This carries over the plan only. If the extension starts fresh without that context, the chat tells you. Repeat anything the CLI needs.
 
-Text you did not submit, including subagent results, shell output, compaction summaries and system updates, never reaches the CLI. When a turn starts with nothing new from you, the reply says so and nothing is sent.
+When the CLI sends a task list, the chat shows its progress. If OpenCode offers `todowrite` and your rules allow it, the list also appears in **Work Status → Tasks**. Otherwise the chat shows the list as text.
+
+OpenCode builds that support native tool settlement and withdrawal can give Antigravity access to OpenChamber tools. OpenCode checks permissions for each call. A page can accept your answer later. Automatic delivery requires a matching OpenChamber server on loopback that can verify your submission. If delivery fails, send your answer in chat.
+
+When you switch to another provider, the extension converts Antigravity's tool calls to text with the tool name, input and result. It also recognizes older calls named `shell` or `read` when the reply identifies Antigravity or the extension can match it to saved session context. OpenCode's own tool calls keep their original results.
+
+The extension sends tool results back to the call that requested them. It never resends earlier instructions, compaction summaries or system updates as your next message. A message sent during a turn goes out with the next request.
 
 The plugin notes each message when you submit it and clears the note just before handing the message to the CLI. A message without a note is never sent, so a message is handed over at most once, and a forked session does not resend its parent's messages. If the note cannot be cleared, the message is not sent and the turn fails with "Antigravity could not record this message, so it was not sent. It goes out with your next message." If a turn fails before a message reaches the CLI, for example because the CLI was not found, that message is sent with your next message. The plugin keeps at most 50 submitted messages per session that have not been sent, and messages you sent while another model was answering are not sent to the CLI when you switch to an Antigravity model.
 
@@ -107,7 +113,7 @@ Pages Antigravity shows through the built-in provider do not wait for an answer.
 
 ## Permissions
 
-The CLI stays in its default mode. In our runs it asked before edits, before commands, and before reading a file outside its project. The plugin answers each request with the checks OpenCode makes for its own tools, against the current agent's permission rules. A rule that asks opens a prompt, and "Always" saves a rule in OpenChamber for the project.
+On builds with the native tool bridge, the extension selects the CLI's Plan mode for Plan and read-only agents and its default mode for Build when those modes are available. The plugin checks requests against the current agent's permission rules. A rule that asks opens a prompt, and "Always" saves a rule in OpenChamber for the project.
 
 - A file outside the session's folder and the project first asks for access to its folder (`external_directory`, shown as "Access files outside the project"). "Always" allows that folder, or the whole repository it is in.
 - Then a read asks `read`, and an edit asks `edit`. "Always" allows every read, or every edit, as it does in OpenCode.
@@ -150,7 +156,7 @@ Set `OPENCODE_ANTIGRAVITY_PATH` on the OpenCode server to the CLI's full path. W
 - **The reply says the service has been disabled for the account.** This message comes from Google. See Terms and risk and appeal with Google.
 - **"Antigravity models only answer chat messages. Pick a different Small Model in Settings → Sessions."** Choose another Small Model in that setting.
 
-If a control request to the CLI gets no answer within 30 seconds, the plugin stops that CLI process. The next message starts it again and resumes the conversation.
+If a control request to the CLI gets no answer within 30 seconds, the plugin stops that CLI process. The next message starts it again and tries to resume the conversation if the CLI supports it.
 
 ## Remove
 
