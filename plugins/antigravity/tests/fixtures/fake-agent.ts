@@ -6,7 +6,7 @@
  * [die], [spawn-child], [usage:<used>/<size>], [no-usage]. Other text is echoed with the current model.
  * FAKE_AGY_LOG receives request records and startup argument/environment names.
  * FAKE_AGY_STATE persists known session ids across processes.
- * FAKE_AGY_MODE selects silent-init, exit-init, auth-init, silent-new, or close-stdout.
+ * FAKE_AGY_MODE selects silent-init, exit-init, auth-init, silent-new, close-stdout, or http-only.
  * [bad-update] emits a malformed notification containing SECRET-PAYLOAD.
  */
 import { AgentSideConnection, ndJsonStream, RequestError } from "@agentclientprotocol/sdk";
@@ -53,6 +53,20 @@ const agent = (connection: AgentSideConnection): Agent => {
     log("session/prompt", params);
     const { sessionId } = params;
     const text = params.prompt.filter((part) => part.type === "text").map((part) => part.text).join(" ");
+    if (text.includes("[permission-mcp]")) {
+      const args = { Arguments: {}, ServerName: "opencode", ToolName: "demo_marker" };
+      const toolCall = {
+        sessionUpdate: "tool_call", toolCallId: "call_mcp", name: "call_mcp_tool",
+        args: text.includes("[conflict]") ? { ...args, CommandLine: "unexpected" } : args,
+        status: "pending" as const, kind: "execute" as const, title: "MCP Tool demo_marker", rawInput: args,
+      };
+      const answer = await connection.requestPermission({
+        sessionId, toolCall,
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      });
+      log("permission-response", answer.outcome);
+      return { stopReason: "end_turn" as const };
+    }
     const read = text.match(/\[agy-read:([^\]]+)\]/);
     const run = text.match(/\[agy-run:([^\]]+)\]/);
     if (read || run) {
@@ -163,6 +177,7 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (process.env.FAKE_AGY_MODE === "silent-init") return await new Promise<never>(() => {});
       if (process.env.FAKE_AGY_MODE === "exit-init") process.exit(1);
       if (process.env.FAKE_AGY_MODE === "auth-init") throw RequestError.authRequired();
+      if (process.env.FAKE_AGY_MODE === "http-only") return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
       return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true }, sessionCapabilities: { resume: {}, close: {} } } };
     },
     authenticate: (params) => { log("authenticate", params); return {}; },

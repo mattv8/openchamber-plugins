@@ -1,7 +1,9 @@
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import type { AgentConnection, AgentSession, ConversationState, SessionLayer, SessionLayerOptions, TurnObserver, TurnRequest, TurnResult } from "../types.js";
 import { AgentFailure } from "../types.js";
-import { chooseOption } from "./permission.js";
+import { chooseOption, warnRelayRefusal } from "./permission.js";
+import { createBridge, type Bridge } from "../bridge/index.js";
+import { ModeLost } from "./modes.js";
 
 const DEFAULT_CANCEL_DEADLINE_MS = 10_000;
 const PERMISSION_DRAIN_MS = 3_000;
@@ -20,12 +22,33 @@ interface ActiveTurn {
 }
 
 interface Conversation {
+  readonly bridge?: Bridge;
   readonly sessionID: string;
   readonly sessionId: string;
   readonly connection: AgentConnection;
   readonly connectionKey: Promise<AgentConnection>;
   model: string | undefined;
   active: ActiveTurn | undefined;
+}
+
+function relay(input: unknown, server: string): boolean {
+  return typeof input === "object" && input !== null && "ServerName" in input && input.ServerName === server;
+}
+
+function relayDecision(request: RequestPermissionRequest, conversation: Conversation): "allow" | "cancel" | undefined {
+  const call = request.toolCall;
+  const raw = call.rawInput;
+  const named = call.name === "call_mcp_tool";
+  if (!raw || typeof raw !== "object") return named ? "cancel" : undefined;
+  if (!named && !("ServerName" in raw) && !("ToolName" in raw)) return undefined;
+  if (!named || call.kind !== "execute" || call.locations?.length || !conversation.connection.supportsHttp) return "cancel";
+  if (Object.keys(raw).length !== 3
+    || !("ServerName" in raw) || typeof raw.ServerName !== "string"
+    || !("ToolName" in raw) || typeof raw.ToolName !== "string"
+    || !("Arguments" in raw) || !raw.Arguments || typeof raw.Arguments !== "object" || Array.isArray(raw.Arguments)) return "cancel";
+  const once = request.options.filter((option) => option.kind === "allow_once");
+  if (once.length !== 1 || !once[0]?.optionId || new Set(request.options.map((option) => option.optionId)).size !== request.options.length) return "cancel";
+  return conversation.bridge?.offers(raw.ServerName, raw.ToolName) ? "allow" : "cancel";
 }
 
 function abortError(): Error {
@@ -40,6 +63,8 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   let closed = false;
   let closing: Promise<void> | undefined;
   const conversations = new Map<string, Conversation>();
+  // A replacement transport can resume the same ACP session after a timeout.
+  const modeSessions = new Map<string, string>();
   const queues = new Map<string, Promise<void>>();
   const generations = new Map<string, number>();
   const tombstones = new Map<string, Promise<void>>();
@@ -84,6 +109,13 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     return closingConnection;
   }
 
+  function closeBridge(bridge: Bridge) {
+    const pending = bridge.close().catch(() => { closeFailed = true; });
+    closes.add(pending);
+    void pending.then(() => { closes.delete(pending); });
+    return pending;
+  }
+
   async function waitForCloses() {
     if (closes.size === 0 && starts.size === 0) {
       if (closeFailed) throw new AgentFailure("other", CLOSE_FAILURE_MESSAGE);
@@ -110,7 +142,9 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     const current = connected;
     connected = undefined;
     for (const conversation of conversations.values()) {
+      if (conversation.connection.advertisedMode?.(conversation.sessionId)) modeSessions.set(conversation.sessionID, conversation.sessionId);
       if (conversation.active) stopTurn(conversation.active);
+      if (conversation.bridge) void closeBridge(conversation.bridge);
     }
     conversations.clear();
     if (current) return closeConnection(current);
@@ -148,7 +182,13 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     const matches = [...conversations.values()].filter((item) => item.connectionKey === key && item.sessionId === request.sessionId);
     const conversation = matches.length === 1 ? matches[0] : undefined;
     const turn = conversation?.active;
-    if (!conversation || !turn || turn.state !== "prompting" || turn.controller.signal.aborted || !canAllow(request)) return chooseOption(request, "cancel");
+    if (!conversation || !turn || turn.state !== "prompting" || turn.controller.signal.aborted) return chooseOption(request, "cancel");
+    const decision = relayDecision(request, conversation);
+    if (decision) {
+      if (decision === "cancel") warnRelayRefusal(options.warn);
+      return chooseOption(request, decision);
+    }
+    if (!canAllow(request)) return chooseOption(request, "cancel");
     const controller = new AbortController();
     const signal = controller.signal;
     return new Promise((resolve) => {
@@ -244,28 +284,28 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     return write;
   }
 
-  async function openConversation(sessionID: string, generation: number): Promise<{ conversation: Conversation; state: ConversationState }> {
+  async function openConversation(sessionID: string, generation: number, bridge?: Bridge, rebindID?: string): Promise<{ conversation: Conversation; state: ConversationState }> {
     const existing = conversations.get(sessionID);
     if (existing) return { conversation: existing, state: "continued" };
     const connectionPromise = connect();
     const connection = await connectionPromise;
     requireValid(sessionID, generation);
-    const saved = tombstones.has(sessionID) ? undefined : await options.store.get(sessionID);
+    const saved = rebindID ?? (tombstones.has(sessionID) ? undefined : await options.store.get(sessionID));
     requireValid(sessionID, generation);
     let session: AgentSession | undefined;
     let state: ConversationState = "fresh";
     if (saved) {
       try {
-        session = await control(connection, () => connection.resumeSession(saved, options.directory));
+        session = await control(connection, () => connection.resumeSession(saved, options.directory, bridge?.server));
         state = "resumed";
       } catch (error) {
-        if (isUnresponsive(error)) throw error;
+        if (rebindID || isUnresponsive(error)) throw error;
         requireValid(sessionID, generation);
         session = undefined;
       }
     }
     if (!session) {
-      session = await control(connection, () => connection.newSession(options.directory));
+      session = await control(connection, () => connection.newSession(options.directory, bridge?.server));
       if (!valid(sessionID, generation) || connecting !== connectionPromise) {
         void closeSession(connection, session.sessionId).catch(() => {});
         throw abortError();
@@ -294,7 +334,9 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       throw abortError();
     }
     reportModels(session);
+    if (state === "fresh") modeSessions.delete(sessionID);
     const conversation: Conversation = {
+      ...(bridge ? { bridge } : {}),
       sessionID, sessionId: session.sessionId, connection, connectionKey: connectionPromise, model: session.currentModel, active: undefined,
     };
     if (connecting === connectionPromise) conversations.set(sessionID, conversation);
@@ -324,6 +366,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       if (outcome === "abandoned") {
         if (conversations.get(conversation.sessionID) === conversation) {
           conversations.delete(conversation.sessionID);
+          if (conversation.bridge) void closeBridge(conversation.bridge);
           const removal = options.store.remove(conversation.sessionID);
           tombstones.set(conversation.sessionID, removal);
           void removal.then(
@@ -344,17 +387,60 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     }
   }
 
-  async function runTurn(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number): Promise<TurnResult> {
+  async function runTurn(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number, recovered = false): Promise<TurnResult> {
     await drains.get(request.sessionID);
     requireValid(request.sessionID, generation);
     if (signal.aborted) throw abortError();
-    const { conversation, state } = await openConversation(request.sessionID, generation);
+    const existing = conversations.get(request.sessionID);
+    const rotate = existing && request.native && existing.connection.canRebind;
+    const bridge = request.native && (!existing || rotate) ? await createBridge() : undefined;
+    let ready = false;
+    let deliveryStarted = false;
+    let dispose: (() => void) | undefined;
+    try {
+      requireValid(request.sessionID, generation);
+      if (signal.aborted) throw abortError();
+      if (bridge && request.native) dispose = bridge.begin({ ...request.native, signal, ready: () => ready });
+      if (rotate) {
+        await control(existing.connection, () => existing.connection.closeSession(existing.sessionId, "rebind"));
+        requireValid(request.sessionID, generation);
+        if (conversations.get(request.sessionID) !== existing) throw abortError();
+        conversations.delete(request.sessionID);
+      }
+      const { conversation, state } = await openConversation(request.sessionID, generation, bridge, rotate ? existing.sessionId : undefined);
+      return await promptConversation(request, {
+        ...observer,
+        beforePrompt() {
+          deliveryStarted = true;
+          return observer.beforePrompt();
+        },
+      }, signal, generation, conversation, state, (active) => {
+        ready = active;
+        if (!active) dispose?.();
+      });
+    } catch (error) {
+      if (!(error instanceof ModeLost) || rotate || deliveryStarted || recovered || !valid(request.sessionID, generation)) throw error;
+      const stale = conversations.get(request.sessionID);
+      if (!stale) throw error;
+      conversations.delete(request.sessionID);
+      await closeSession(stale.connection, stale.sessionId);
+      await options.store.remove(request.sessionID);
+    } finally {
+      dispose?.();
+      if (bridge) await closeBridge(bridge);
+    }
+    return runTurn(request, observer, signal, generation, true);
+  }
+
+  async function promptConversation(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number, conversation: Conversation, state: ConversationState, setReady: (active: boolean) => void): Promise<TurnResult> {
     requireValid(request.sessionID, generation);
     if (signal.aborted) throw abortError();
     const controller = new AbortController();
     const turn: ActiveTurn = { controller, agent: request.agent, sessionID: request.sessionID, stopped: undefined, state: "preparing", permissions: new Set(), tasks: new Set(), feedback: new Set() };
     conversation.active = turn;
     const cancel = () => { stopTurn(turn); };
+    const withdraw = () => { setReady(false); };
+    controller.signal.addEventListener("abort", withdraw, { once: true });
     signal.addEventListener("abort", cancel, { once: true });
     try {
       observer.onConversation(state);
@@ -362,22 +448,55 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         await control(conversation.connection, () => conversation.connection.setModel(conversation.sessionId, request.slug));
         conversation.model = request.slug;
       }
+      const select = conversation.connection.selectMode;
+      const readOnly = request.native && select ? await options.readOnly?.(request.agent, request.sessionID) ?? false : false;
+      const confirmMode = async () => {
+        if (!request.native || !select) return;
+        if (controller.signal.aborted) throw abortError();
+        if (conversation.connection.advertisedMode?.(conversation.sessionId)) {
+          modeSessions.set(request.sessionID, conversation.sessionId);
+        } else if (modeSessions.get(request.sessionID) === conversation.sessionId) {
+          throw new Error("The resumed Antigravity session lost its mode selector");
+        }
+        await control(conversation.connection, () => select(conversation.sessionId, request.agent, readOnly));
+      };
+      await confirmMode();
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
-      await observer.beforePrompt();
+      const restore = await observer.beforePrompt();
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
       let parts = request.prompt;
       let result: TurnResult | undefined;
+      const relayed = new Set<string>();
       while (true) {
+        try {
+          await confirmMode();
+        } catch (error) {
+          if (!result && restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
+          throw error;
+        }
+        if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+        if (!result && observer.claimPages) {
+          parts = await observer.claimPages(controller.signal);
+          if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+          if (!parts.length) throw new Error("Page answer delivery could not be confirmed. Please resend if needed.");
+        }
         turn.state = "prompting";
+        setReady(true);
         const prompt = conversation.connection.prompt({
           sessionId: conversation.sessionId,
           parts,
           signal: controller.signal,
           onUpdate: (update) => {
-            if (conversation.active === turn && !controller.signal.aborted) observer.onUpdate(update);
+            if (conversation.active !== turn || controller.signal.aborted) return;
+            if (conversation.bridge && "call" in update) {
+              if (relay(update.call.rawInput, conversation.bridge.server.name)) relayed.add(update.call.toolCallId);
+              if (relayed.has(update.call.toolCallId)) return;
+            }
+            observer.onUpdate(update);
           },
         });
         const current = await waitForPrompt(prompt, conversation, turn);
+        setReady(false);
         await drainPermissions(turn.tasks);
         if (turn.stopped) throw turn.stopped.error;
         if (controller.signal.aborted) throw abortError();
@@ -395,6 +514,8 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         turn.feedback.clear();
       }
     } finally {
+      controller.signal.removeEventListener("abort", withdraw);
+      withdraw();
       endTurn(turn);
       signal.removeEventListener("abort", cancel);
       if (conversation.active === turn) conversation.active = undefined;
@@ -433,6 +554,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       });
     },
     async remove(sessionID) {
+      modeSessions.delete(sessionID);
       generations.set(sessionID, (generations.get(sessionID) ?? 0) + 1);
       for (const invalidate of invalidations.get(sessionID) ?? []) invalidate();
       invalidations.delete(sessionID);
@@ -440,6 +562,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       const conversation = conversations.get(sessionID);
       conversations.delete(sessionID);
       if (conversation?.active) stopTurn(conversation.active);
+      if (conversation?.bridge) await closeBridge(conversation.bridge);
       let failure: unknown;
       if (conversation) {
         try {

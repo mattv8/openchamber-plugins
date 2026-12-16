@@ -26,12 +26,15 @@ class FakeConnection implements AgentConnection {
   readonly prompts: Array<{ input: Parameters<AgentConnection["prompt"]>[0]; response: ReturnType<typeof deferred<TurnResult>> }> = [];
   resumeFails = false;
   nextId = 0;
-  async newSession(): Promise<AgentSession> {
+  server?: Parameters<AgentConnection["newSession"]>[1];
+  async newSession(_cwd?: string, server?: Parameters<AgentConnection["newSession"]>[1]): Promise<AgentSession> {
+    this.server = server;
     const sessionId = `acp-${++this.nextId}`;
     this.calls.push(`new ${sessionId}`);
     return { sessionId, models, currentModel: "model" };
   }
-  async resumeSession(sessionId: string): Promise<AgentSession> {
+  async resumeSession(sessionId: string, _cwd?: string, server?: Parameters<AgentConnection["resumeSession"]>[2]): Promise<AgentSession> {
+    this.server = server;
     this.calls.push(`resume ${sessionId}`);
     if (this.resumeFails) throw new Error("resume");
     return { sessionId, models, currentModel: "model" };
@@ -51,10 +54,12 @@ function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; 
   const connections: FakeConnection[] = [];
   const stored = new Map<string, string>();
   const checks: Parameters<SessionLayerOptions["askPermission"]>[0][] = [];
+  const warnings: string[] = [];
   const reported: (readonly { slug: string; name: string }[])[] = [];
   let ask: (check: Parameters<SessionLayerOptions["askPermission"]>[0], signal: AbortSignal) => Promise<PermissionOutcome> = async () => "allowed";
   const handlers: Array<(request: RequestPermissionRequest, signal: AbortSignal) => Promise<unknown>> = [];
   const layer = createSessionLayer({
+    warn: (message) => { warnings.push(message); },
     directory: "/repo",
     connect: async (input) => { handlers.push(input.permission); const connection = new FakeConnection(); connections.push(connection); return connection; },
     store: {
@@ -65,7 +70,7 @@ function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; 
     askPermission: (check, signal) => { checks.push(check); return ask(check, signal); },
     onModels: (value) => { reported.push(value); },
   }, timing);
-  return { layer, connections, stored, checks, reported, handlers, permit: (value: RequestPermissionRequest, incoming = new AbortController().signal) => handlers.at(-1)!(value, incoming), setAsk: (value: typeof ask) => { ask = value; } };
+  return { layer, connections, stored, checks, warnings, reported, handlers, permit: (value: RequestPermissionRequest, incoming = new AbortController().signal) => handlers.at(-1)!(value, incoming), setAsk: (value: typeof ask) => { ask = value; } };
 }
 
 function observer() {
@@ -75,6 +80,39 @@ function observer() {
 }
 async function tick() { await new Promise((resolve) => setTimeout(resolve, 0)); }
 const signal = () => new AbortController().signal;
+
+test("a failed page claim cannot dispatch an empty prompt", async () => {
+  const { layer, connections } = setup();
+  const current = observer();
+  const outcome = layer.run(request("chat"), { ...current, claimPages: async () => [] }, signal()).catch((error: unknown) => error);
+  expect(await outcome).toBeInstanceOf(Error);
+  expect(connections[0]?.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("removing a session aborts its in-flight claim and does not prompt", async () => {
+  const { layer, connections } = setup();
+  const entered = deferred<void>();
+  const aborted = deferred<void>();
+  let claims = 0;
+  const running = layer.run(request("chat"), {
+    ...observer(),
+    claimPages: async (claimSignal) => {
+      claims++;
+      entered.resolve();
+      if (!claimSignal.aborted) await new Promise<void>((resolve) => claimSignal.addEventListener("abort", () => resolve(), { once: true }));
+      aborted.resolve();
+      return [{ kind: "text", text: "claimed" }];
+    },
+  }, signal()).catch((error: unknown) => error);
+  await entered.promise;
+  await layer.remove("chat");
+  await aborted.promise;
+  expect(await running).toBeInstanceOf(Error);
+  expect(connections[0]?.prompts).toHaveLength(0);
+  expect(claims).toBe(1);
+  await layer.close();
+});
 
 test("serializes three turns after a failed middle turn and switches models", async () => {
   const { layer, connections } = setup();
@@ -151,6 +189,314 @@ test("routes permissions only to the active turn", async () => {
   expect(checks[0]).toEqual({ sessionID: "a", agent: "build", request: permission("acp-1") });
   connections[0]!.prompts[0]!.response.resolve(result); await turn;
   expect(await permit(permission("acp-1"))).toEqual({ outcome: { outcome: "cancelled" } });
+});
+
+function relayPermission(sessionId: string, server: string): RequestPermissionRequest {
+  const input = { Arguments: {}, ServerName: server, ToolName: "example" };
+  const toolCall = { toolCallId: "relay", name: "call_mcp_tool", kind: "execute" as const, title: "MCP Tool example", rawInput: input };
+  return {
+    sessionId,
+    toolCall,
+    options: [{ kind: "allow_once", optionId: "allow", name: "Allow" }, { kind: "reject_once", optionId: "reject", name: "Reject" }],
+  };
+}
+
+test("an advertised relay selects allow once without planning or executing a tool", async () => {
+  const { layer, connections, permit, checks } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true });
+  const emitted: unknown[] = [];
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    emit: (part) => { emitted.push(part); },
+  } }, observer(), signal());
+  try {
+    await tick();
+    expect(await permit(relayPermission("acp-2", connection.server!.name))).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(checks).toEqual([]);
+    expect(emitted).toEqual([]);
+    connection.prompts[0]!.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
+});
+
+test("invalid relays are cancelled without reaching permission planning", async () => {
+  const { layer, connections, permit, checks, warnings } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true });
+  const emitted: unknown[] = [];
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    emit: (part) => { emitted.push(part); },
+  } }, observer(), signal());
+  try {
+    await tick();
+    const valid = relayPermission("acp-2", connection.server!.name);
+    const raw = valid.toolCall.rawInput as Record<string, unknown>;
+    const invalid: RequestPermissionRequest[] = [
+      { ...valid, options: [{ kind: "allow_always", optionId: "persistent", name: "Always" }] },
+      { ...valid, toolCall: { toolCallId: "other", kind: "other", rawInput: { ServerName: "foreign" } } },
+      { ...valid, toolCall: { toolCallId: "other", kind: "execute", rawInput: { ToolName: "example" } } },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ...raw, ServerName: "foreign" } } },
+      { ...valid, toolCall: { ...valid.toolCall, kind: "read" } },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ServerName: raw.ServerName } } },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ...raw, Arguments: null } } },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ...raw, CommandLine: "echo unexpected" } } },
+      { ...valid, toolCall: { ...valid.toolCall, locations: [{ path: "/outside" }] } },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ...raw, ToolName: "unadvertised" } } },
+      { ...valid, options: [...valid.options, { kind: "allow_once", optionId: "other", name: "Allow again" }] },
+      { ...valid, options: [...valid.options, { kind: "reject_once", optionId: "allow", name: "Duplicate" }] },
+      { ...valid, toolCall: { ...valid.toolCall, rawInput: { ToolName: "example" } } },
+    ];
+    for (const value of invalid) expect(await permit(value)).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(warnings).toHaveLength(invalid.length);
+    expect(new Set(warnings).size).toBe(1);
+    expect(warnings[0]).not.toContain(connection.server!.name);
+    expect(checks).toEqual([]);
+    expect(emitted).toEqual([]);
+    expect(await permit(permission("acp-2"))).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(checks).toHaveLength(1);
+    connection.prompts[0]!.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
+});
+
+test("a relay is cancelled when the connection did not advertise HTTP", async () => {
+  const { layer, connections, permit, checks } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: false });
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  } }, observer(), signal());
+  try {
+    await tick();
+    expect(await permit(relayPermission("acp-2", connection.server?.name ?? "unadvertised"))).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(checks).toEqual([]);
+    connection.prompts[0]!.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
+});
+
+test("a subsequent turn without rebind refuses the previous relay", async () => {
+  const { layer, connections, permit, checks } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true });
+  const input: TurnRequest = { ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  } };
+  const first = layer.run(input, observer(), signal());
+  let next: Promise<TurnResult> | undefined;
+  try {
+    await tick();
+    const relay = relayPermission("acp-2", connection.server!.name);
+    connection.prompts[0]!.response.resolve(result);
+    await first;
+    next = layer.run(input, observer(), signal());
+    await tick();
+    expect(await permit(relay)).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(checks).toEqual([]);
+    connection.prompts[1]!.response.resolve(result);
+    await next;
+  } finally {
+    void first.catch(() => {});
+    void next?.catch(() => {});
+    await layer.close();
+  }
+});
+
+test("a correction prompt cannot reuse the previous relay binding", async () => {
+  const { layer, connections, permit, checks, setAsk } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true });
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  } }, observer(), signal());
+  try {
+    await tick();
+    const relay = relayPermission("acp-2", connection.server!.name);
+    setAsk(async () => ({ feedback: "correct this" }));
+    expect(await permit(permission("acp-2"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+    connection.prompts[0]!.response.resolve(result);
+    await tick();
+    expect(connection.prompts[1]!.input.parts).toEqual([{ kind: "text", text: "correct this" }]);
+    expect(await permit(relay)).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(checks).toHaveLength(1);
+    connection.prompts[1]!.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
+});
+
+test("stopping a turn immediately refuses its relay", async () => {
+  const { layer, connections, permit, checks } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true });
+  const controller = new AbortController();
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  } }, observer(), controller.signal).catch((error: unknown) => error);
+  try {
+    await tick();
+    const relay = relayPermission("acp-2", connection.server!.name);
+    controller.abort();
+    expect(await permit(relay)).toEqual({ outcome: { outcome: "cancelled" } });
+    expect(checks).toEqual([]);
+    connection.prompts[0]!.response.resolve(result);
+    expect(await turn).toMatchObject({ name: "AbortError" });
+  } finally {
+    await layer.close();
+  }
+});
+
+test("a mode change during delivery is checked again before submitting", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  let changed = false;
+  let restored = false;
+  Object.assign(connections[0]!, { selectMode: async () => {
+    if (changed) throw new Error("mode changed");
+  } });
+  try {
+    await expect(layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+      ...observer(), beforePrompt: async () => {
+        changed = true;
+        return async () => { restored = true; };
+      },
+    }, signal())).rejects.toThrow("mode changed");
+    expect(connections[0]!.prompts).toHaveLength(0);
+    expect(restored).toBe(true);
+  } finally {
+    await layer.close();
+  }
+});
+
+test("page claim runs once after the final mode check and before the first prompt", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  const events: string[] = [];
+  Object.assign(connection, { selectMode: async () => { events.push("mode"); } });
+  const originalPrompt = connection.prompt.bind(connection);
+  connection.prompt = (input) => { events.push("prompt"); return originalPrompt(input); };
+  const running = layer.run({ ...request("a"), native: { tools: [], emit() {} } }, {
+    ...observer(),
+    beforePrompt: async () => { events.push("outbox"); },
+    claimPages: async () => { events.push("claim"); return [{ kind: "text", text: "answer" }]; },
+  }, signal());
+  await tick();
+  expect(events).toEqual(["mode", "outbox", "mode", "claim", "prompt"]);
+  expect(connection.prompts[0]?.input.parts).toEqual([{ kind: "text", text: "answer" }]);
+  connection.prompts[0]!.response.resolve(result);
+  await running;
+  await layer.close();
+});
+
+test("a rebind timeout cannot erase the selector requirement on a replacement connection", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const first = connections[0]!;
+  Object.assign(first, { canRebind: true, advertisedMode: () => true, selectMode: async () => {} });
+  const input = { ...request("a"), native: { tools: [], emit() {} } };
+  const started = deferred<void>();
+  try {
+    const turn = layer.run(input, { ...observer(), beforePrompt: async () => { started.resolve(); } }, signal());
+    await started.promise;
+    await tick();
+    first.prompts[0]!.response.resolve(result);
+    await turn;
+    first.closeSession = async () => { throw new AgentFailure("unresponsive", "timeout"); };
+    await expect(layer.run(input, observer(), signal())).rejects.toThrow("timeout");
+    await layer.listModels();
+    const replacement = connections[1]!;
+    Object.assign(replacement, { advertisedMode: () => false, selectMode: async () => {} });
+    const reply = layer.run(input, { ...observer(), beforePrompt: async () => { throw new Error("unexpected handover"); } }, signal());
+    await expect(reply).rejects.toThrow("mode selector");
+    expect(replacement.calls).toContain("resume acp-2");
+    expect(replacement.prompts).toHaveLength(0);
+  } finally {
+    await layer.close();
+  }
+});
+
+test("a native turn renews its endpoint and never sends the next prompt if rebinding fails", async () => {
+  const { layer, connections } = setup();
+  const input = { ...request("a"), native: { tools: [], emit() {} } };
+  const start = async () => {
+    const ready = deferred<void>();
+    const turn = layer.run(input, { ...observer(), beforePrompt: async () => { ready.resolve(); } }, signal());
+    await ready.promise;
+    await tick();
+    const connection = connections[0]!;
+    connection.prompts.at(-1)!.response.resolve(result);
+    await turn;
+    return connection.server!;
+  };
+  try {
+    const first = await start();
+    const connection = connections[0]!;
+    Object.assign(connection, { canRebind: true });
+    const second = await start();
+    expect(second.name).not.toBe(first.name);
+    expect(connection.calls).toContain("resume acp-1");
+    connection.resumeFails = true;
+    await expect(layer.run(input, observer(), signal())).rejects.toThrow("resume");
+    expect(connection.prompts).toHaveLength(2);
+  } finally {
+    await layer.close();
+  }
+});
+
+test("a correction cannot inherit an outstanding native permission or admit a late request", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const started = deferred<AbortSignal>();
+  const prompting = deferred<void>();
+  const turn = layer.run({ ...request("a"), native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    emit(part) { started.resolve(Object.getOwnPropertyDescriptor(part, Symbol.for("@opencode/plugin/tool-withdrawal"))?.value); },
+  } }, { ...observer(), beforePrompt: async () => { prompting.resolve(); } }, signal());
+  try {
+    await prompting.promise;
+    await tick();
+    const connection = connections[0]!;
+    const server = connection.server!;
+    const call = () => fetch(server.url, {
+      method: "POST", headers: { authorization: server.headers[0]!.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "example" } }),
+      signal: AbortSignal.timeout(2000),
+    }).then(response => response.json()).catch(() => undefined);
+    const pending = call();
+    const withdrawal = await started.promise;
+    setAsk(async () => ({ feedback: "correct this" }));
+    await permit(permission("acp-1"));
+    connection.prompts[0]!.response.resolve(result);
+    await tick();
+    expect(connection.prompts[1]!.input.parts).toEqual([{ kind: "text", text: "correct this" }]);
+    expect(withdrawal.aborted).toBe(true);
+    await pending;
+    expect(await call()).toHaveProperty("error");
+    connection.prompts[1]!.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
 });
 
 test("feedback prompts preserve the turn, deduplicate and aggregate results", async () => {

@@ -4,6 +4,11 @@ import { hasDeny, type PermissionRule } from "../permission/policy.js";
 import { scanCommand } from "../permission/shell-scan.js";
 import type { PermissionCheck } from "../types.js";
 
+export function warnRelayRefusal(warn?: (message: string) => void): void {
+  try { warn?.("Antigravity: refused an MCP request that did not match the active tool bridge."); }
+  catch { /* A logging failure must not delay the refusal. */ }
+}
+
 export type PlannedCheck = Omit<PermissionCheck, "sessionID" | "agent">;
 export interface PlanContext {
   readonly paths: PathContext;

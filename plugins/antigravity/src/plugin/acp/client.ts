@@ -3,13 +3,17 @@ import type { AnyMessage, RequestPermissionRequest, RequestPermissionResponse, S
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { Readable, Writable } from "node:stream";
+import { isDeepStrictEqual } from "node:util";
 import { AgentFailure, type AgentConnection, type AgentSession, type AgentUpdate, type PromptPart, type ToolCallContent, type ToolCallReport } from "../types.js";
 import { childEnvironment } from "./child-env.js";
 import { isExecutablePathAbsolute } from "./binary.js";
 import { classifyFailure, EXITED_HINT, NOT_FOUND_HINT, UNRESPONSIVE_HINT } from "./failure.js";
 import { processSpawnOptions, terminateTree } from "./process-tree.js";
+import { createModes } from "./modes.js";
+import { warnRelayRefusal } from "./permission.js";
 
 export interface StartAgentOptions {
+  readonly warn?: (message: string) => void;
   readonly binary: string | undefined;
   readonly cwd: string;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -83,6 +87,14 @@ function toContent(part: PromptPart, images: boolean): ContentBlock {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function conflictingRelay(params: unknown): boolean {
+  const call = record(record(params)?.toolCall);
+  if (!call || !("args" in call)) return false;
+  const relay = call.name === "call_mcp_tool" || [record(call.args), record(call.rawInput)]
+    .some((input) => input && ("ServerName" in input || "ToolName" in input));
+  return relay && !isDeepStrictEqual(call.args, call.rawInput);
 }
 
 async function answerPermission(options: StartAgentOptions, request: RequestPermissionRequest, signal: AbortSignal): Promise<RequestPermissionResponse> {
@@ -178,6 +190,7 @@ export async function startAgent(options: StartAgentOptions): Promise<AgentConne
 
 async function connectChild(child: ChildProcessWithoutNullStreams, options: StartAgentOptions, exited: Promise<void>): Promise<AgentConnection> {
   const listeners = new Map<string, (update: SessionUpdate) => void>();
+  const selectors = new Map<string, ReturnType<typeof createModes>>();
   const pendingPrompts = new Map<string, (error: AgentFailure) => void>();
   const stream = ndJsonStream(Writable.toWeb(child.stdin) as WritableStream<Uint8Array>, byteStream(child.stdout));
   const requestIds = new Set<number>();
@@ -206,6 +219,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
           const params: unknown = message.params;
           if (typeof params !== "object" || params === null || !("sessionId" in params) || typeof params.sessionId !== "string" || !("update" in params)) return;
           try {
+            selectors.get(params.sessionId)?.update(params.update);
             const update = normalizeUpdate(params.update);
             if (update) listeners.get(params.sessionId)?.(update);
           } catch { /* A malformed update or consumer failure must not reach SDK logging. */ }
@@ -213,6 +227,10 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
         return;
       }
       if (!("method" in message) && !("id" in message)) return;
+      if ("method" in message && message.method === "session/request_permission" && "id" in message && conflictingRelay(message.params)) {
+        warnRelayRefusal(options.warn);
+        return writer.write({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "cancelled" } } });
+      }
       if (!("method" in message) && "id" in message) {
         if (typeof message.id !== "number" || !requestIds.delete(message.id)) return;
       }
@@ -250,15 +268,37 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
     clientInfo: { name: "openchamber-antigravity", version: options.clientVersion },
   }));
   const images = initialized.agentCapabilities?.promptCapabilities?.image === true;
+  const sessions = initialized.agentCapabilities?.sessionCapabilities;
+  const supportsHttp = initialized.agentCapabilities?.mcpCapabilities?.http === true;
   return {
+    supportsHttp,
+    canRebind: supportsHttp && Boolean(sessions?.resume && sessions.close),
+    advertisedMode: (sessionId) => selectors.get(sessionId)?.advertised === true,
     closed,
-    newSession: async (cwd) => {
-      const result = await call(agent.request("session/new", { cwd, mcpServers: [] }));
+    newSession: async (cwd, server) => {
+      const result = await call(agent.request("session/new", { cwd, mcpServers: supportsHttp && server ? [server] : [] }));
+      selectors.set(result.sessionId, createModes(result));
       return sessionOf(result.sessionId, result);
     },
-    resumeSession: async (sessionId, cwd) => sessionOf(sessionId, await call(agent.request("session/resume", { sessionId, cwd, mcpServers: [] }))),
+    resumeSession: async (sessionId, cwd, server) => {
+      const result = await call(agent.request("session/resume", { sessionId, cwd, mcpServers: supportsHttp && server ? [server] : [] }));
+      selectors.set(sessionId, createModes(result, selectors.get(sessionId)?.advertised));
+      return sessionOf(sessionId, result);
+    },
+    selectMode: async (sessionId, name, readOnly) => {
+      const modes = selectors.get(sessionId);
+      if (!modes) throw new Error("Antigravity session closed before mode selection");
+      await modes.select(name, async (method, params) => {
+        if (method === "session/set_mode" && params.modeId) return call(agent.request(method, { sessionId, modeId: params.modeId }));
+        if (method === "session/set_config_option" && params.configId && params.value) {
+          return call(agent.request(method, { sessionId, configId: params.configId, value: params.value }));
+        }
+        throw new Error("Invalid Antigravity mode selector");
+      }, readOnly);
+    },
     setModel: async (sessionId, modelId) => { await call(agent.request("session/set_model", { sessionId, modelId })); },
-    closeSession: async (sessionId) => {
+    closeSession: async (sessionId, reason) => {
+      if (reason !== "rebind") selectors.delete(sessionId);
       listeners.delete(sessionId);
       pendingPrompts.get(sessionId)?.(new AgentFailure("other", ABANDONED_MESSAGE));
       pendingPrompts.delete(sessionId);

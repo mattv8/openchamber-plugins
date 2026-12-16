@@ -12,6 +12,148 @@ const turn = { stopReason: "end_turn", usage: { output: 2, thought: 3 }, context
 const createLanguageModel = (id: string, dependencies: Omit<Dependencies, "takeInput" | "beforeSend"> & Partial<Pick<Dependencies, "takeInput" | "beforeSend">>) =>
   createModel(id, { takeInput: () => ({ parts: [{ kind: "text", text: "hello" }], messageIDs: ["id"] }), beforeSend: async () => {}, ...dependencies });
 
+test("a consumed page is dropped while ordinary user input remains", async () => {
+  const answer = { messageID: "page", callID: "call", sha256: "a".repeat(64) };
+  const calls: string[] = [];
+  let prompt: readonly PromptPart[] = [];
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({ parts: [{ kind: "text", text: "before" }, { kind: "text", text: "page text" }, { kind: "text", text: "after" }], messageIDs: ["user"], pages: [{ answer, partIndex: 1 }] }),
+    pageAnswers: async (mode) => { calls.push(mode); return [{ messageID: "page", status: mode === "verify" ? "verified" : "consumed" }]; },
+    run: async (_request, observer, signal) => { await observer.beforePrompt(); prompt = await observer.claimPages!(signal); return turn; },
+  });
+  const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+  const reader = stream.getReader();
+  while (!(await reader.read()).done) { /* Drain the stream. */ }
+  expect(calls).toEqual(["verify", "claim"]);
+  expect(prompt).toEqual([{ kind: "text", text: "before" }, { kind: "text", text: "after" }]);
+});
+
+test("unavailable page verification does not start a conversation", async () => {
+  let runs = 0;
+  const answer = { messageID: "page", callID: "call", sha256: "a".repeat(64) };
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({ parts: [{ kind: "text", text: "page text" }], messageIDs: [], pages: [{ answer, partIndex: 0 }] }),
+    pageAnswers: async () => { throw new Error("private detail"); },
+    run: async () => { runs++; return turn; },
+  });
+  const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+  const reader = stream.getReader();
+  const output = [];
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    output.push(next.value);
+  }
+  expect(runs).toBe(0);
+  expect(JSON.stringify(output)).toContain("could not be confirmed");
+  expect(JSON.stringify(output)).not.toContain("private detail");
+});
+
+test("verification receives the request abort signal and does not start a stopped turn", async () => {
+  const controller = new AbortController();
+  const answer = { messageID: "page", callID: "call", sha256: "a".repeat(64) };
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let runs = 0;
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({ parts: [{ kind: "text", text: "page" }], messageIDs: [], pages: [{ answer, partIndex: 0 }] }),
+    pageAnswers: async (_mode, _session, _answers, callbackSignal) => {
+      entered();
+      await new Promise<void>((resolve) => callbackSignal!.addEventListener("abort", () => resolve(), { once: true }));
+      throw new Error("cancelled");
+    },
+    run: async () => { runs++; return turn; },
+  });
+  const result = Promise.resolve(model.doStream({
+    ...options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }),
+    abortSignal: controller.signal,
+  }));
+  await started;
+  controller.abort();
+  await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  expect(runs).toBe(0);
+});
+
+test("session cancellation reaches the page claim callback", async () => {
+  const answer = { messageID: "page", callID: "call", sha256: "a".repeat(64) };
+  let observed = false;
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({ parts: [{ kind: "text", text: "page" }], messageIDs: [], pages: [{ answer, partIndex: 0 }] }),
+    pageAnswers: async (mode, _session, _answers, callbackSignal) => {
+      if (mode === "verify") return [{ messageID: "page", status: "verified" }];
+      await new Promise<void>((resolve) => callbackSignal!.addEventListener("abort", () => { observed = true; resolve(); }, { once: true }));
+      throw new Error("cancelled");
+    },
+    run: async (_request, observer) => {
+      const controller = new AbortController();
+      const claim = observer.claimPages!(controller.signal);
+      controller.abort();
+      expect(await claim).toEqual([]);
+      return turn;
+    },
+  });
+  const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+  const reader = stream.getReader();
+  while (!(await reader.read()).done) { /* A stopped claim must not raise a resend error. */ }
+  expect(observed).toBe(true);
+});
+
+test("a page-only turn does not hand over the ordinary outbox", async () => {
+  const answer = { messageID: "page", callID: "call", sha256: "a".repeat(64) };
+  let handedOver = 0;
+  let sent: readonly PromptPart[] = [];
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({ parts: [{ kind: "text", text: "page answer" }], messageIDs: [], pages: [{ answer, partIndex: 0 }] }),
+    beforeSend: async () => { handedOver++; throw new Error("ordinary storage unavailable"); },
+    pageAnswers: async (mode) => [{ messageID: "page", status: mode === "verify" ? "verified" : "claimed" }],
+    run: async (_request, observer, signal) => { await observer.beforePrompt(); sent = await observer.claimPages!(signal); return turn; },
+  });
+  const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+  const reader = stream.getReader();
+  while (!(await reader.read()).done) { /* Drain the stream. */ }
+  expect(handedOver).toBe(0);
+  expect(sent).toEqual([{ kind: "text", text: "page answer" }]);
+});
+
+test("page batches retain successes through verification and claim failures and report once", async () => {
+  const answers = Array.from({ length: 151 }, (_, index) => ({ messageID: `m${index}`, callID: `c${index}`, sha256: "a".repeat(64) }));
+  const calls: { mode: string; ids: string[] }[] = [];
+  let sent: readonly PromptPart[] = [];
+  const model = createLanguageModel("model", {
+    groups: () => [],
+    takeInput: () => ({
+      parts: answers.map((answer) => ({ kind: "text" as const, text: answer.messageID })),
+      messageIDs: [],
+      pages: answers.map((answer, partIndex) => ({ answer, partIndex })),
+    }),
+    pageAnswers: async (mode, _sessionID, batch) => {
+      calls.push({ mode, ids: batch.map((answer) => answer.messageID) });
+      if ((mode === "verify" && batch[0]?.messageID === "m50") || (mode === "claim" && batch[0]?.messageID === "m100")) throw new Error("unavailable");
+      return batch.map((answer) => ({ messageID: answer.messageID, status: mode === "verify" ? "verified" as const : "claimed" as const }));
+    },
+    run: async (_request, observer, signal) => { await observer.beforePrompt(); sent = await observer.claimPages!(signal); return turn; },
+  });
+  const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+  const reader = stream.getReader();
+  const output = [];
+  for (;;) {
+    const next = await reader.read();
+    if (next.done) break;
+    output.push(next.value);
+  }
+  expect(calls.map(({ mode, ids }) => [mode, ids.length, ids[0]])).toEqual([
+    ["verify", 50, "m0"], ["verify", 50, "m50"], ["verify", 50, "m100"], ["verify", 1, "m150"],
+    ["claim", 50, "m0"], ["claim", 50, "m100"], ["claim", 1, "m150"],
+  ]);
+  expect(sent).toEqual([...answers.slice(0, 50), answers[150]!].map((answer) => ({ kind: "text", text: answer.messageID })));
+  expect(output.filter((part) => part.type === "text-start" && part.id === "page-delivery-notice")).toHaveLength(1);
+});
+
 test("renders a tool once and closes text around it", () => {
   const renderer = createRenderer();
   const parts = [
@@ -173,6 +315,35 @@ test("concurrent streams retain their own message IDs in reverse send order", as
   await observers[1]!.beforePrompt();
   await observers[0]!.beforePrompt();
   expect(delivered).toEqual([["same", ["three"]], ["same", ["one", "two"]]]);
+});
+
+test("only a capable host gets native calls, with text closed before the tool", async () => {
+  const seen: string[][] = [];
+  const model = createLanguageModel("m", {
+    groups: () => [],
+    run: async (request, observer) => {
+      seen.push(request.native?.tools.map(tool => tool.name) ?? []);
+      observer.onUpdate({ kind: "message", text: "before" });
+      request.native?.emit({ type: "tool-call", toolCallId: "one", toolName: "shell", input: "{}" });
+      observer.onUpdate({ kind: "message", text: "after" });
+      return turn;
+    },
+  });
+  for (const capable of [false, true]) {
+    const input = options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" });
+    input.tools = [{ type: "function", name: "shell", inputSchema: { type: "object" } }];
+    if (capable) Object.defineProperty(input, Symbol.for("@opencode/plugin/tool-settlement"), { value: true });
+    const reader = (await model.doStream(input)).stream.getReader();
+    const types: string[] = [];
+    while (true) {
+      const item = await reader.read();
+      if (item.done) break;
+      types.push(item.value.type);
+    }
+    if (capable) expect(types.slice(3, 6)).toEqual(["text-end", "tool-call", "text-start"]);
+    else expect(types).not.toContain("tool-call");
+  }
+  expect(seen).toEqual([[], ["shell"]]);
 });
 
 test("delivery recording failure errors the stream with the same object", async () => {

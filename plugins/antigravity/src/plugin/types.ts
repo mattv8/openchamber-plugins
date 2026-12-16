@@ -1,4 +1,5 @@
-import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { McpServerHttp, RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
+import type { LanguageModelV3FunctionTool, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 
 export interface AgentModel { readonly slug: string; readonly name: string }
 export type ToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
@@ -25,10 +26,16 @@ export type AgentUpdate =
 export type PromptPart =
   | { readonly kind: "text"; readonly text: string }
   | { readonly kind: "image"; readonly data: string; readonly mimeType: string };
+export interface PageAnswer {
+  readonly messageID: string;
+  readonly callID: string;
+  readonly sha256: string;
+}
 /** What the user submitted for one request: the parts to send and the stored ids of the messages they came from. */
 export interface SubmittedInput {
   readonly parts: readonly PromptPart[];
   readonly messageIDs: readonly string[];
+  readonly pages?: readonly { readonly answer: PageAnswer; readonly partIndex: number }[];
 }
 /** The delivery of a message could not be recorded, so the message was not handed to the agent. */
 export class DeliveryNotRecorded extends Error {
@@ -65,11 +72,15 @@ export class AgentFailure extends Error {
  * its pending prompt, so an abandoned turn leaves nothing behind.
  */
 export interface AgentConnection {
+  readonly supportsHttp?: boolean;
+  readonly canRebind?: boolean;
+  advertisedMode?(sessionId: string): boolean;
   readonly closed: Promise<void>;
-  newSession(cwd: string): Promise<AgentSession>;
-  resumeSession(sessionId: string, cwd: string): Promise<AgentSession>;
+  newSession(cwd: string, server?: McpServerHttp & { type: "http" }): Promise<AgentSession>;
+  resumeSession(sessionId: string, cwd: string, server?: McpServerHttp & { type: "http" }): Promise<AgentSession>;
+  selectMode?(sessionId: string, agent: string, readOnly: boolean): Promise<void>;
   setModel(sessionId: string, modelId: string): Promise<void>;
-  closeSession(sessionId: string): Promise<void>;
+  closeSession(sessionId: string, reason?: "rebind"): Promise<void>;
   prompt(input: { sessionId: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
   close(): Promise<void>;
 }
@@ -97,6 +108,10 @@ export interface ConversationStore {
 }
 export type ConversationState = "continued" | "resumed" | "fresh";
 export interface TurnRequest {
+  readonly native?: {
+    readonly tools: readonly LanguageModelV3FunctionTool[];
+    readonly emit: (part: LanguageModelV3StreamPart) => void;
+  };
   readonly sessionID: string;
   /** The OpenCode agent whose permission rules apply. A turn without one is refused before it gets here. */
   readonly agent: string;
@@ -108,9 +123,11 @@ export interface TurnObserver {
   onUpdate(update: AgentUpdate): void;
   /**
    * Awaited once, after the model is set and immediately before the prompt is handed to the agent.
-   * A rejection stops the turn: the prompt is not sent and `run` rejects with that same error.
+   * A rejection stops the turn. The returned function restores the outbox only if mode confirmation
+   * fails before the first prompt is submitted.
    */
-  beforePrompt(): Promise<void>;
+  beforePrompt(): Promise<void | (() => Promise<void>)>;
+  claimPages?(signal: AbortSignal): Promise<readonly PromptPart[]>;
 }
 export interface SessionLayer {
   listModels(): Promise<readonly AgentModel[]>;
@@ -119,6 +136,8 @@ export interface SessionLayer {
   close(): Promise<void>;
 }
 export interface SessionLayerOptions {
+  readonly warn?: (message: string) => void;
+  readonly readOnly?: (agent: string, sessionID: string) => Promise<boolean>;
   readonly directory: string;
   /** `signal` aborts when the agent withdraws the request or its connection ends. */
   readonly connect: (handlers: { permission: (request: RequestPermissionRequest, signal: AbortSignal) => Promise<RequestPermissionResponse> }) => Promise<AgentConnection>;

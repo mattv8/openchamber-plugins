@@ -9,8 +9,8 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - The plugin starts one program, `agy acp`, without a shell. It reads no CLI credentials or config and calls no Google API.
 - Only messages the user submitted reach the CLI. Titles and compaction summaries are answered locally without a model (`side-requests.ts`), because answering them through the CLI would make it a raw model proxy.
 - Feedback the user types when rejecting a permission request is the one other text that reaches the CLI: word for word, as the next prompt of the same turn (`acp/session.ts`). Its only source is `Permission.CorrectedError` behind `Tool.Error`; a deny rule's reason (`Permission.BlockedError`) is not user text and is never sent.
-- Subagent results, shell output, system updates and compaction summaries stay in OpenCode.
-- This plugin's own provider does not offer OpenChamber's agent tools to the CLI. The maintainer declined an MCP bridge for that provider; OpenCode's built-in provider offers the tools through its own bridge.
+- Return native tool results only to the authenticated MCP request that initiated them. Never turn results, system updates or compaction summaries into user prompts.
+- The plugin provider may offer a per-session loopback MCP bridge when the primary OpenCode stream supports native settlement and withdrawal. Expose only advertised tools. Let OpenCode execute and check permissions, withdraw abandoned requests before agy's deadline, and refuse ambiguous dispatch. Older hosts get no bridge. The built-in provider owns its own bridge.
 - The child process gets the server's environment without variables whose names start with `OPENCODE_` or `OPENCHAMBER_` (`acp/child-env.ts`).
 
 ## Turns
@@ -21,7 +21,7 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 
 ## Permissions
 
-- The plugin never sets the CLI's mode, so the CLI keeps its default, which asks before edits and commands. Each request is checked against the current agent's OpenCode permission rules (`permission-bridge.ts`).
+- Select only advertised Plan and default modes. Preserve edit and command checks against the current agent's OpenCode permission rules (`permission-bridge.ts`) in either mode. Stop before prompting if the CLI cannot confirm a requested change.
 - The plugin never answers `allow_always`. "Always" saves a rule in OpenChamber for the project.
 - A request without an allow-once option is refused without a prompt. A turn without an identifiable agent is refused.
 - Each request makes the assertions OpenCode 2.4.5 makes for its own tools, in OpenCode's order (`acp/permission.ts`): `external_directory` for targets outside `location.directory` and `location.project.directory`, then the tool's own action with OpenCode's resource and `save` (`*` for reads and edits, the scanner's prefix per command). These were captured from a running OpenCode, not inferred. The first assertion that is not allowed ends the sequence.

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { PluginContext } from "./host.js";
-import type { PromptPart, SubmittedInput } from "./types.js";
+import type { PageAnswer, PromptPart, SubmittedInput } from "./types.js";
 
 /** The fields of a request message that the plugin reads. */
 export interface RequestMessage {
@@ -37,7 +37,7 @@ export interface Outbox {
    * Removes ids that are about to be handed to the agent. Rejects, and writes nothing, when one of them is no longer
    * pending; rejects too when the write fails. Memory is then unchanged.
    */
-  handedOver(sessionID: string, messageIDs: readonly string[]): Promise<void>;
+  handedOver(sessionID: string, messageIDs: readonly string[]): Promise<() => Promise<void>>;
   /** Empties the session's list; writes storage only when the session is tracked. Never rejects. */
   clear(sessionID: string): Promise<void>;
   forget(sessionID: string): Promise<void>;
@@ -53,6 +53,7 @@ interface StoredRecord {
   readonly type: string;
   readonly text: string | undefined;
   readonly files: readonly unknown[];
+  readonly metadata: unknown;
 }
 
 interface Offer {
@@ -115,6 +116,7 @@ function parseRecord(value: unknown): StoredRecord | undefined {
     type: value.type,
     text: typeof value.text === "string" ? value.text : undefined,
     files: Array.isArray(value.files) ? value.files : [],
+    metadata: value.metadata,
   };
 }
 
@@ -170,24 +172,58 @@ function recordFor(message: RequestMessage, records: ReadonlyMap<string, StoredR
   return typeof message.id === "string" ? records.get(message.id) : undefined;
 }
 
+function pageAnswer(record: StoredRecord): PageAnswer | undefined {
+  const metadata = record.metadata;
+  if (record.type !== "synthetic" || !record.text || !isRecord(metadata)
+    || metadata.source !== "openchamber-page-answer"
+    || (metadata.outcome !== "answered" && metadata.outcome !== "declined")
+    || typeof metadata.callId !== "string" || !metadata.callId) return undefined;
+  return { messageID: record.id, callID: metadata.callId, sha256: createHash("sha256").update(record.text, "utf8").digest("hex") };
+}
+
+export function pageCandidates(requestMessages: readonly RequestMessage[], storedRecords: unknown): PageAnswer[] {
+  const records = parseRecords(storedRecords);
+  if (!records) return [];
+  const answers: PageAnswer[] = [];
+  const ids = new Map<string, number>();
+  const calls = new Map<string, number>();
+  for (const message of messagesAfterLastAssistant(requestMessages)) {
+    if (typeof message.id === "string") ids.set(message.id, (ids.get(message.id) ?? 0) + 1);
+    const record = message.role === "user" ? recordFor(message, records) : undefined;
+    const answer = record && pageAnswer(record);
+    if (!answer) continue;
+    calls.set(answer.callID, (calls.get(answer.callID) ?? 0) + 1);
+    answers.push(answer);
+  }
+  return answers.filter((answer) => ids.get(answer.messageID) === 1 && calls.get(answer.callID) === 1);
+}
+
 /**
  * The user input a request adds: the slice after its last assistant message, restricted to messages that the outbox
- * holds as submitted and that the store records as user messages. `undefined` means the stored records cannot be
- * read, so the caller must fail closed.
+ * holds as submitted and that the store records as user messages. Page candidates are included for later host
+ * verification, not treated as trusted input. `undefined` means the stored records cannot be read.
  */
-export function submittedInput(requestMessages: readonly RequestMessage[], storedRecords: unknown, pending: readonly string[]): SubmittedInput | undefined {
+export function submittedInput(requestMessages: readonly RequestMessage[], storedRecords: unknown, pending: readonly string[], candidates: readonly PageAnswer[] = []): SubmittedInput | undefined {
   const records = parseRecords(storedRecords);
   if (records === undefined) return undefined;
   const submitted = new Set(pending);
   const parts: PromptPart[] = [];
   const messageIDs: string[] = [];
+  const pages: { answer: PageAnswer; partIndex: number }[] = [];
+  const candidatesByID = new Map(candidates.map((answer) => [answer.messageID, answer]));
   for (const message of messagesAfterLastAssistant(requestMessages)) {
     const record = recordFor(message, records);
+    const answer = record && message.role === "user" ? candidatesByID.get(record.id) : undefined;
+    if (record && answer && record.text) {
+      pages.push({ answer, partIndex: parts.length });
+      parts.push({ kind: "text", text: record.text });
+      continue;
+    }
     if (record === undefined || record.type !== USER_TYPE || !submitted.has(record.id)) continue;
     parts.push(...submittedParts(record));
     messageIDs.push(record.id);
   }
-  return { parts, messageIDs };
+  return pages.length ? { parts, messageIDs, pages } : { parts, messageIDs };
 }
 
 export function firstSubmittedText(storedRecords: unknown): string | undefined {
@@ -282,6 +318,7 @@ export function createOutbox(storage: PluginContext["storage"], options: OutboxO
   const sessionLimit = options.sessionLimit ?? DEFAULT_SESSION_LIMIT;
   const sessions = new Map<string, SessionOutbox>();
   const tails = new Map<string, Promise<void>>();
+  const handovers = new Map<string, WeakRef<object>>();
 
   // Runs the task after the session's earlier ones; a failed task does not block the next.
   const enqueue = <T>(sessionID: string, task: () => Promise<T>): Promise<T> => {
@@ -357,12 +394,27 @@ export function createOutbox(storage: PluginContext["storage"], options: OutboxO
         const state = stateOf(sessionID);
         await refresh(sessionID, state);
         if (messageIDs.some((id) => !state.ids.includes(id))) throw new Error(STALE_HANDOVER_MESSAGE);
+        const unsent = state.ids.filter(id => messageIDs.includes(id));
         await commit(sessionID, state, state.ids.filter((id) => !messageIDs.includes(id)));
+        const handover = {};
+        for (const [id, marker] of handovers) {
+          if (marker.deref() === undefined) handovers.delete(id);
+        }
+        handovers.set(sessionID, new WeakRef(handover));
+        return () => enqueue(sessionID, async () => {
+          if (handovers.get(sessionID)?.deref() !== handover) return;
+          const current = stateOf(sessionID);
+          await refresh(sessionID, current);
+          await commit(sessionID, current, mergeIDs(unsent, current.ids, idLimit));
+          handovers.delete(sessionID);
+        });
       });
     },
     clear(sessionID) {
       return enqueue(sessionID, async () => {
         const state = stateOf(sessionID);
+        handovers.delete(sessionID);
+        await succeeded(() => refresh(sessionID, state));
         state.ids = [];
         state.unsaved = [];
         if (state.tracked) await settle(() => commit(sessionID, state, []));
@@ -370,6 +422,7 @@ export function createOutbox(storage: PluginContext["storage"], options: OutboxO
     },
     forget(sessionID) {
       return enqueue(sessionID, async () => {
+        handovers.delete(sessionID);
         sessions.delete(sessionID);
         await settle(() => storage.remove(outboxKey(sessionID)));
       });
