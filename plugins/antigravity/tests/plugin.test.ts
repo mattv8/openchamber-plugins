@@ -1142,6 +1142,18 @@ test("a stored finish marker anchors just the intervening provider turn across r
   expect(last).not.toContain("changed decision");
 });
 
+test("a compacted first request cannot silently omit unseen turns or send recent text", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-b");
+  const compacted = { id: "summary", type: "compaction", status: "completed", metadata: { recent: "private tool arguments" } };
+  const turn = await offerTurn(fake, [compacted, TWO_RECORDS[1]], [
+    requestMessage("summary", "user", "private tool arguments"), TWO_MESSAGES[1]!,
+  ]);
+  await expect(runTurn(model, turn, userPrompt("B-TEXT"))).rejects.toThrow("could not verify");
+  expect(await promptCount(logPath)).toBe(0);
+});
+
 test.each([true, false])("first use after another provider, embedded context: %s", async supported => {
   const { fake, logPath } = await start({ cache: CACHE, ...(supported ? { agentMode: "embedded-context" } : {}) });
   const model = await openModel(fake);
