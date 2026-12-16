@@ -7,7 +7,8 @@ User-visible behavior is described in [`plugins/antigravity/README.md`](../plugi
 Section 6 of Antigravity's terms permits running the unmodified CLI through its supported interfaces behind a third-party UI. Everything here keeps the plugin inside that.
 
 - The plugin starts one program, `agy acp`, without a shell. It reads no CLI credentials or config and calls no Google API.
-- Only messages the user submitted reach the CLI. Titles and compaction summaries are answered locally without a model (`side-requests.ts`), because answering them through the CLI would make it a raw model proxy.
+- User prompts come from submitted messages and verified page answers. Titles and compaction summaries are answered locally without a model (`side-requests.ts`).
+- On the first Build prompt after a built-in provider's Plan turn, attach only the last visible plan as an ACP resource when `embeddedContext` is advertised. Require matching stored and request text, session, cursor and exact directory. Do not resume an ID taken from the transcript or turn history into prompt text.
 - Feedback the user types when rejecting a permission request is the one other text that reaches the CLI: word for word, as the next prompt of the same turn (`acp/session.ts`). Its only source is `Permission.CorrectedError` behind `Tool.Error`; a deny rule's reason (`Permission.BlockedError`) is not user text and is never sent.
 - Return native tool results only to the authenticated MCP request that initiated them. Never turn results, system updates or compaction summaries into user prompts.
 - The plugin provider may offer a per-session loopback MCP bridge when the primary OpenCode stream supports native settlement and withdrawal. Expose only advertised tools. Let OpenCode execute and check permissions, withdraw abandoned requests before agy's deadline, and refuse ambiguous dispatch. Older hosts get no bridge. The built-in provider owns its own bridge.
@@ -18,6 +19,8 @@ Section 6 of Antigravity's terms permits running the unmodified CLI through its 
 - A message is handed to the CLI at most once. Its id enters a per-session outbox in plugin storage when the user submits it and leaves just before the prompt is sent (`user-input.ts`, `recordHandover` in `setup.ts`). A message without an outbox entry is never sent, and a failed outbox write fails the turn.
 - A failed turn is not retried, because a retry would run the agent's tools twice.
 - Fork, revert and compaction change OpenCode's history only. The CLI keeps its own conversation.
+- Bind saved ACP IDs to the exact working directory. A successful legacy resume establishes the first binding. Invalidate earlier bindings on observed account removal or authentication failure. These signals cannot establish the CLI account's identity.
+- ACP plan notifications replace the whole list. Use a provider-executed `todowrite` only when offered and allowed; otherwise show the snapshot as text. Keep ordinary native tool results intact on provider handoff.
 
 ## Permissions
 
