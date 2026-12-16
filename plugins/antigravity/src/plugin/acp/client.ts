@@ -11,6 +11,7 @@ import { classifyFailure, EXITED_HINT, NOT_FOUND_HINT, UNRESPONSIVE_HINT } from 
 import { processSpawnOptions, terminateTree } from "./process-tree.js";
 import { createModes } from "./modes.js";
 import { warnRelayRefusal } from "./permission.js";
+import { parsePlan } from "./plan.js";
 
 export interface StartAgentOptions {
   readonly warn?: (message: string) => void;
@@ -70,6 +71,10 @@ function toolReport(update: ToolCallUpdate): ToolCallReport {
 }
 
 function toUpdate(update: SessionUpdate): AgentUpdate | undefined {
+  if (update.sessionUpdate === "plan") {
+    const entries = parsePlan(update);
+    return entries ? { kind: "plan", entries } : undefined;
+  }
   if ((update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") && update.content.type === "text") {
     return { kind: update.sessionUpdate === "agent_message_chunk" ? "message" : "thought", text: update.content.text };
   }
@@ -125,6 +130,10 @@ function normalizeUpdate(value: unknown): SessionUpdate | undefined {
   if (tag === "usage_update") {
     if (typeof update.used !== "number" || !Number.isFinite(update.used) || typeof update.size !== "number" || !Number.isFinite(update.size)) return undefined;
     return { sessionUpdate: tag, used: update.used, size: update.size };
+  }
+  if (tag === "plan") {
+    const entries = parsePlan(update);
+    return entries ? { sessionUpdate: tag, entries: [...entries] } : undefined;
   }
   if (tag !== "tool_call" && tag !== "tool_call_update") return undefined;
   if (typeof update.toolCallId !== "string") return undefined;

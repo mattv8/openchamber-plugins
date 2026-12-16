@@ -36,7 +36,8 @@ function resultText(result: unknown): string {
 
 function isTool(part: Part): boolean {
   return part != null && part.providerExecuted === true && typeof part.name === "string"
-    && part.name.startsWith("antigravity_") && (part.type === "tool-call" || part.type === "tool-result");
+    && (part.name.startsWith("antigravity_") || (part.name === "todowrite" && part.id?.startsWith("antigravity-plan-") === true))
+    && (part.type === "tool-call" || part.type === "tool-result");
 }
 
 function textPart(result: Part, call?: Part): Part {

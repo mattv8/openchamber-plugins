@@ -11,7 +11,7 @@ import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
 import { createPermissionBridge } from "./permission-bridge.js";
 import { createPageAnswers } from "./page-answers.js";
-import { isReadOnly } from "./permission/policy.js";
+import { allowsTodos, isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
@@ -179,7 +179,7 @@ async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: rea
   }
 }
 
-function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, connection: ProviderConnection, pageAnswers: ReturnType<typeof createPageAnswers>): RegistrationStep[] {
+function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, connection: ProviderConnection, pageAnswers: ReturnType<typeof createPageAnswers>, canShowTodos: (agent: string, sessionID: string) => Promise<boolean>): RegistrationStep[] {
   return [
     () => ctx.aisdk.hook("sdk", (input) => {
       if (!state.owned || input.package !== SDK_PACKAGE) return;
@@ -192,6 +192,7 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
           takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
           beforeSend: (sessionID, messageIDs) => recordHandover(inputs.outbox, sessionID, messageIDs),
           pageAnswers,
+          canShowTodos,
         }),
       };
     }, HOOK_SCOPE),
@@ -382,7 +383,8 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
           });
         }
       }),
-      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection, createPageAnswers(runtime.env)),
+      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection, createPageAnswers(runtime.env),
+        async (agent, sessionID) => allowsTodos(await rules(agent, sessionID))),
     ], () => connection.close());
   } catch (error: unknown) {
     connection.close();

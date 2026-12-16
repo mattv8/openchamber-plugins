@@ -5,6 +5,16 @@ import type { Message } from "../src/plugin/host.js";
 const call = { type: "tool-call", id: "1", name: "antigravity_read", providerExecuted: true, input: { path: "a" } };
 const result = { type: "tool-result", id: "1", name: "antigravity_read", providerExecuted: true, result: { type: "text", value: "done" } };
 
+test("rewrites only Antigravity plan tasks and preserves unrelated native tasks", () => {
+  const planCall = { ...call, id: "antigravity-plan-1", name: "todowrite" };
+  const planResult = { ...result, id: "antigravity-plan-1", name: "todowrite" };
+  const otherCall = { ...planCall, id: "other" };
+  const otherResult = { ...planResult, id: "other" };
+  const output = replaceToolRunsWithText([{ role: "assistant", content: [planCall, planResult, otherCall, otherResult] }]);
+  expect(output[0]?.content[0]?.type).toBe("text");
+  expect(output[0]?.content.slice(1)).toEqual([otherCall, otherResult]);
+});
+
 test("replaces a completed run at the call, retaining fields, cache and other parts", () => {
   const before = { type: "text", text: "before" };
   const after = { type: "text", text: "after" };

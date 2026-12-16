@@ -1,5 +1,6 @@
 import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3FinishReason, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider";
 import { isAbsolute, relative, sep } from "node:path";
+import { randomUUID } from "node:crypto";
 import { PROVIDER_ID, resolveSlug } from "./catalog.js";
 import type { ModelGroup } from "./catalog.js";
 import { toolNameForKind } from "./tool-name.js";
@@ -32,6 +33,7 @@ const REDUNDANT_TITLES: Readonly<Record<string, readonly string[]>> = {
 
 export interface Dependencies {
   readonly directory?: string;
+  readonly canShowTodos?: (agent: string, sessionID: string) => Promise<boolean>;
   readonly carriedContextTokens?: (sessionID: string) => number | undefined;
   readonly run: SessionLayer["run"];
   readonly groups: () => readonly ModelGroup[];
@@ -43,6 +45,26 @@ export interface Dependencies {
 }
 
 const PAGE_BATCH_SIZE = 50;
+
+async function canShowPlan(
+  check: NonNullable<Dependencies["canShowTodos"]>,
+  request: { agent: string; sessionID: string; signal: AbortSignal },
+): Promise<boolean> {
+  if (request.signal.aborted) return false;
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<boolean>((resolve) => {
+    onAbort = () => resolve(false);
+    request.signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => check(request.agent, request.sessionID)).then((allowed) => allowed === true).catch(() => false),
+      aborted,
+    ]);
+  } finally {
+    request.signal.removeEventListener("abort", onAbort);
+  }
+}
 
 async function pageBatches(
   callback: Dependencies["pageAnswers"],
@@ -280,8 +302,9 @@ function toolSummary(call: ToolCallReport, directory: string | undefined): strin
   return summary;
 }
 
-export function createRenderer(directory?: string): Renderer {
+export function createRenderer(directory?: string, nativePlan = false): Renderer {
   const calls = new Map<string, { report: ToolCallReport; settled: boolean }>();
+  let lastPlanSnapshot: string | undefined;
   let current: { type: "text" | "reasoning"; id: string } | undefined;
   let textCount = 0;
   let reasoningCount = 0;
@@ -303,6 +326,25 @@ export function createRenderer(directory?: string): Renderer {
   return {
     closeText: close,
     push(update) {
+      if (update.kind === "plan") {
+        const snapshot = JSON.stringify(update.entries);
+        if (snapshot === lastPlanSnapshot) return [];
+        lastPlanSnapshot = snapshot;
+        const labels = { pending: "Pending", in_progress: "In progress", completed: "Completed" };
+        const text = update.entries.map((entry) => `- ${labels[entry.status]}: ${entry.content}`).join("\n");
+        const parts = close();
+        if (nativePlan) {
+          const toolCallId = `antigravity-plan-${randomUUID()}`;
+          parts.push(
+            { type: "tool-call", toolCallId, toolName: "todowrite", input: JSON.stringify({ todos: update.entries.map(({ content, status }) => ({ content, status })) }), providerExecuted: true },
+            { type: "tool-result", toolCallId, toolName: "todowrite", result: text },
+          );
+        } else {
+          const id = `plan-${++textCount}`;
+          parts.push({ type: "text-start", id }, { type: "text-delta", id, delta: text ? `Plan:\n${text}` : "Plan cleared." }, { type: "text-end", id });
+        }
+        return parts;
+      }
       if (update.kind === "message" || update.kind === "thought") {
         const type = update.kind === "message" ? "text" : "reasoning";
         const parts: LanguageModelV3StreamPart[] = [];
@@ -388,7 +430,12 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const resolved = resolveSlug(dependencies.groups(), modelID, { ...(slug === undefined ? {} : { slug }), ...(effort === undefined ? {} : { effort }) }) ?? slug ?? modelID;
       const abort = new AbortController();
       const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
-      const renderer = createRenderer(dependencies.directory);
+      const offeredPlan = (options.tools ?? []).some((tool) => tool.type === "function" && tool.name === "todowrite");
+      const nativePlan = offeredPlan && dependencies.canShowTodos
+        ? await canShowPlan(dependencies.canShowTodos, { agent, sessionID, signal })
+        : false;
+      if (options.abortSignal?.aborted) throw new DOMException("The turn was aborted", "AbortError");
+      const renderer = createRenderer(dependencies.directory, nativePlan);
       const selectedInput = input;
       let cancelled = false;
       let ended = false;
