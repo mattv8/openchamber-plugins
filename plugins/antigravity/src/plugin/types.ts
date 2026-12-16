@@ -18,9 +18,15 @@ export interface ToolCallReport {
   readonly content?: readonly ToolCallContent[];
   readonly locations?: readonly ToolCallLocation[];
 }
+export interface PlanEntry {
+  readonly content: string;
+  readonly status: "pending" | "in_progress" | "completed";
+  readonly priority: "high" | "medium" | "low";
+}
 export type AgentUpdate =
   | { readonly kind: "message"; readonly text: string }
   | { readonly kind: "thought"; readonly text: string }
+  | { readonly kind: "plan"; readonly entries: readonly PlanEntry[] }
   | { readonly kind: "tool-call"; readonly call: ToolCallReport }
   | { readonly kind: "tool-call-update"; readonly call: ToolCallReport };
 export type PromptPart =

@@ -346,6 +346,106 @@ test("only a capable host gets native calls, with text closed before the tool", 
   expect(seen).toEqual([[], ["shell"]]);
 });
 
+test("plan snapshots render once as native tasks or read-only text", () => {
+  const entries = [{ content: "Inspect", status: "in_progress", priority: "high" }] as const;
+  for (const enabled of [false, true]) {
+    const renderer = createRenderer(undefined, enabled);
+    const parts = renderer.push({ kind: "plan", entries });
+    expect(renderer.push({ kind: "plan", entries })).toEqual([]);
+    if (enabled) {
+      expect(parts).toContainEqual(expect.objectContaining({ type: "tool-call", toolName: "todowrite", providerExecuted: true }));
+      expect(parts).toContainEqual(expect.objectContaining({ type: "tool-result", toolName: "todowrite" }));
+      const call = parts.find((part) => part.type === "tool-call");
+      const result = parts.find((part) => part.type === "tool-result");
+      if (call?.type !== "tool-call" || result?.type !== "tool-result") throw new Error("Missing plan pair");
+      expect(JSON.parse(call.input)).toEqual({ todos: [{ content: "Inspect", status: "in_progress" }] });
+      expect(result.toolCallId).toBe(call.toolCallId);
+    } else {
+      expect(parts.some((part) => part.type === "tool-call")).toBe(false);
+      expect(parts.some((part) => part.type === "text-delta" && part.delta.includes("Inspect"))).toBe(true);
+    }
+    const changed = renderer.push({ kind: "plan", entries: [{ ...entries[0], status: "completed" }] });
+    expect(changed.length).toBeGreaterThan(0);
+    if (enabled) {
+      const first = parts.find((part) => part.type === "tool-call");
+      const second = changed.find((part) => part.type === "tool-call");
+      if (first?.type !== "tool-call" || second?.type !== "tool-call") throw new Error("Missing plan calls");
+      expect(second.toolCallId).not.toBe(first.toolCallId);
+    }
+  }
+});
+
+test("plan fallback presents readable statuses and an explicit clear", () => {
+  const renderer = createRenderer();
+  const parts = renderer.push({ kind: "plan", entries: [
+    { content: "First", status: "pending", priority: "low" },
+    { content: "Second", status: "in_progress", priority: "high" },
+    { content: "Third", status: "completed", priority: "medium" },
+  ] });
+  expect(parts.find((part) => part.type === "text-delta")).toMatchObject({
+    delta: "Plan:\n- Pending: First\n- In progress: Second\n- Completed: Third",
+  });
+  expect(renderer.push({ kind: "plan", entries: [] }).find((part) => part.type === "text-delta")).toMatchObject({
+    delta: "Plan cleared.",
+  });
+});
+
+test("aborting while todo permission is pending stops the request", async () => {
+  const controller = new AbortController();
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let release!: (allowed: boolean) => void;
+  const permission = new Promise<boolean>((resolve) => { release = resolve; });
+  let runs = 0;
+  const model = createLanguageModel("m", {
+    groups: () => [],
+    canShowTodos: async () => { entered(); return permission; },
+    run: async () => { runs++; return turn; },
+  });
+  const input = options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" });
+  input.tools = [{ type: "function", name: "todowrite", inputSchema: { type: "object" } }];
+  input.abortSignal = controller.signal;
+  const pending = Promise.resolve(model.doStream(input));
+  await started;
+  controller.abort();
+  const result = await Promise.race([
+    pending.then(() => "resolved", (error: unknown) => error instanceof Error ? error.name : "error"),
+    new Promise<string>((resolve) => setTimeout(() => resolve("timeout"), 100)),
+  ]);
+  release(false);
+  await pending.catch(() => {});
+  expect(result).toBe("AbortError");
+  expect(runs).toBe(0);
+});
+
+test("native plan output requires both the offered tool and permission", async () => {
+  for (const [offered, allowed] of [[false, true], [true, false], [true, true], [true, undefined], [true, "error"]] as const) {
+    const model = createLanguageModel("m", {
+      groups: () => [],
+      ...(allowed === undefined ? {} : { canShowTodos: async (agent: string, sessionID: string) => {
+        expect([agent, sessionID]).toEqual(["build", "s"]);
+        if (allowed === "error") throw new Error("private");
+        return allowed;
+      } }),
+      run: async (_request, observer) => {
+        observer.onUpdate({ kind: "plan", entries: [{ content: "Inspect", status: "pending", priority: "medium" }] });
+        return turn;
+      },
+    });
+    const input = options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" });
+    if (offered) input.tools = [{ type: "function", name: "todowrite", inputSchema: { type: "object" } }];
+    const reader = (await model.doStream(input)).stream.getReader();
+    const parts = [];
+    for (;;) {
+      const item = await reader.read();
+      if (item.done) break;
+      parts.push(item.value);
+    }
+    expect(parts.some((part) => part.type === "tool-call" && part.toolName === "todowrite")).toBe(offered && allowed === true);
+    if (!offered || allowed !== true) expect(parts.some((part) => part.type === "text-delta" && part.delta.includes("Inspect"))).toBe(true);
+  }
+});
+
 test("delivery recording failure errors the stream with the same object", async () => {
   const error = new DeliveryNotRecorded();
   const model = createLanguageModel("m", {

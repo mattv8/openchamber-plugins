@@ -6,6 +6,14 @@ export interface PermissionRule {
   readonly effect: "ask" | "allow" | "deny";
 }
 
+export function allowsTodos(rules: readonly PermissionRule[]): boolean {
+  let allowed = false;
+  for (const rule of rules) {
+    if (matchWildcard("todowrite", rule.action) && matchWildcard("*", rule.resource)) allowed = rule.effect === "allow";
+  }
+  return allowed;
+}
+
 export function isReadOnly(rules: readonly PermissionRule[]): boolean {
   return ["edit", "shell"].every((action) => {
     let denied = false;
