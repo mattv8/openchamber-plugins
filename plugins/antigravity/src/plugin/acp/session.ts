@@ -4,6 +4,7 @@ import { AgentFailure } from "../types.js";
 import { chooseOption, warnRelayRefusal } from "./permission.js";
 import { createBridge, type Bridge } from "../bridge/index.js";
 import { ModeLost } from "./modes.js";
+import { accountChangePending, accountInvalidationVersion, conversationRevision } from "../conversation-store.js";
 
 const DEFAULT_CANCEL_DEADLINE_MS = 10_000;
 const PERMISSION_DRAIN_MS = 3_000;
@@ -27,6 +28,8 @@ interface Conversation {
   readonly sessionId: string;
   readonly connection: AgentConnection;
   readonly connectionKey: Promise<AgentConnection>;
+  readonly accountGeneration: string | undefined;
+  readonly binding?: { state: "pending" | "ready" | "failed"; removal: Promise<void>; revision: string | undefined };
   model: string | undefined;
   active: ActiveTurn | undefined;
 }
@@ -62,19 +65,41 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   let connected: AgentConnection | undefined;
   let closed = false;
   let closing: Promise<void> | undefined;
+  let retiring: Promise<void> | undefined;
+  const connectionCloses = new WeakMap<AgentConnection, Promise<void>>();
+  const uncertainConnections = new WeakSet<AgentConnection>();
   const conversations = new Map<string, Conversation>();
   // A replacement transport can resume the same ACP session after a timeout.
   const modeSessions = new Map<string, string>();
+  const emptySessions = new Map<string, string>();
   const queues = new Map<string, Promise<void>>();
   const generations = new Map<string, number>();
   const tombstones = new Map<string, Promise<void>>();
+  const retirements = new Map<string, Promise<void>>();
   const invalidations = new Map<string, Set<() => void>>();
   const writes = new Map<string, Set<Promise<void>>>();
   const drains = new Map<string, Promise<void>>();
   const closes = new Set<Promise<void>>();
   const starts = new Set<Promise<void>>();
   let closeFailed = false;
+  let work = 0;
+  let retireWhenIdle = false;
   const deadline = timing.cancelDeadlineMs ?? DEFAULT_CANCEL_DEADLINE_MS;
+
+  function maybeRetire() {
+    if (!retireWhenIdle || work || conversations.size || queues.size || !connected || !connecting || uncertainConnections.has(connected)) return;
+    retireWhenIdle = false;
+    void forget(connecting);
+  }
+
+  function trackWork<T>(promise: Promise<T>): Promise<T> {
+    work++;
+    void promise.then(
+      () => { work--; maybeRetire(); },
+      () => { work--; maybeRetire(); },
+    );
+    return promise;
+  }
 
   function endTurn(turn: ActiveTurn) {
     if (turn.state === "ended") return;
@@ -103,7 +128,10 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   }
 
   function closeConnection(connection: AgentConnection): Promise<void> {
+    const existing = connectionCloses.get(connection);
+    if (existing) return existing;
     const closingConnection = Promise.resolve().then(() => connection.close()).catch(() => { closeFailed = true; });
+    connectionCloses.set(connection, closingConnection);
     closes.add(closingConnection);
     void closingConnection.then(() => { closes.delete(closingConnection); });
     return closingConnection;
@@ -147,7 +175,12 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       if (conversation.bridge) void closeBridge(conversation.bridge);
     }
     conversations.clear();
-    if (current) return closeConnection(current);
+    if (current) {
+      const pending = closeConnection(current);
+      retiring = pending;
+      void pending.then(() => { if (retiring === pending) retiring = undefined; });
+      return pending;
+    }
   }
 
   function isUnresponsive(error: unknown): boolean {
@@ -156,7 +189,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
 
   async function control<T>(connection: AgentConnection, call: () => Promise<T>): Promise<T> {
     try {
-      return await call();
+      return await trackWork(call());
     } catch (error) {
       if (isUnresponsive(error) && connected === connection && connecting) {
         void forget(connecting);
@@ -165,11 +198,13 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     }
   }
 
-  async function closeSession(connection: AgentConnection, id: string): Promise<void> {
+  async function closeSession(connection: AgentConnection, id: string): Promise<boolean> {
     try {
       await control(connection, () => connection.closeSession(id));
+      return true;
     } catch (error) {
       if (isUnresponsive(error)) throw error;
+      return false;
     }
   }
 
@@ -238,9 +273,12 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   function connect(): Promise<AgentConnection> {
     if (closed) return Promise.reject(abortError());
     if (connecting) return connecting;
-    const pending: Promise<AgentConnection> = Promise.resolve().then(() => options.connect({
-      permission: (request, signal) => permission(pending, request, signal),
-    }));
+    const pending: Promise<AgentConnection> = Promise.resolve().then(async () => {
+      await retiring;
+      if (closed) throw abortError();
+      if (closeFailed) throw new AgentFailure("other", CLOSE_FAILURE_MESSAGE);
+      return options.connect({ permission: (request, signal) => permission(pending, request, signal) });
+    });
     let established = false;
     connecting = pending;
     void pending.then(
@@ -273,6 +311,25 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     if (!valid(sessionID, generation)) throw abortError();
   }
 
+  async function readAccount(sessionID: string, generation: number) {
+    const version = accountInvalidationVersion();
+    const current = await options.store.accountGeneration?.();
+    requireValid(sessionID, generation);
+    if (accountInvalidationVersion() !== version || accountChangePending(current)) throw abortError();
+    return { current, version };
+  }
+
+  async function requireAccount(sessionID: string, generation: number, expected: string | undefined) {
+    const { current, version } = await readAccount(sessionID, generation);
+    if (current !== expected) throw abortError();
+    return version;
+  }
+
+  function requireAccountVersion(sessionID: string, generation: number, version: number, expected: string | undefined) {
+    requireValid(sessionID, generation);
+    if (accountInvalidationVersion() !== version || accountChangePending(expected)) throw abortError();
+  }
+
   function trackWrite(sessionID: string, write: Promise<void>) {
     const pending = writes.get(sessionID) ?? new Set<Promise<void>>();
     writes.set(sessionID, pending);
@@ -284,17 +341,40 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     return write;
   }
 
-  async function openConversation(sessionID: string, generation: number, bridge?: Bridge, rebindID?: string): Promise<{ conversation: Conversation; state: ConversationState }> {
+  async function writeBinding(input: { sessionID: string; sessionId: string; revision: string | undefined; valid: () => boolean }, condition: "revision" | "vacant") {
+    const conditional = condition === "vacant" ? options.store.setIfVacant : options.store.setIfRevision;
+    if (conditional) {
+      if (!await conditional(input)) throw abortError();
+      return;
+    }
+    const current = condition === "vacant" ? await options.store.get(input.sessionID) : await conversationRevision(options.store, input.sessionID);
+    if (current !== (condition === "vacant" ? undefined : input.revision) || !input.valid()) throw abortError();
+    await options.store.set(input.sessionID, input.sessionId);
+  }
+
+  async function openConversation(sessionID: string, generation: number, bridge?: Bridge, rebindID?: string, expectedAccount?: { value: string | undefined }): Promise<{ conversation: Conversation; state: ConversationState }> {
     const existing = conversations.get(sessionID);
     if (existing) return { conversation: existing, state: "continued" };
+    let accountGeneration: string | undefined;
+    if (expectedAccount) {
+      await requireAccount(sessionID, generation, expectedAccount.value);
+      accountGeneration = expectedAccount.value;
+    } else {
+      accountGeneration = (await readAccount(sessionID, generation)).current;
+    }
     const connectionPromise = connect();
     const connection = await connectionPromise;
     requireValid(sessionID, generation);
+    const revision = await conversationRevision(options.store, sessionID);
     const saved = rebindID ?? (tombstones.has(sessionID) ? undefined : await options.store.get(sessionID));
     requireValid(sessionID, generation);
+    if (!tombstones.has(sessionID) && await conversationRevision(options.store, sessionID) !== revision) throw abortError();
+    requireValid(sessionID, generation);
+    if (connecting !== connectionPromise) throw abortError();
     let session: AgentSession | undefined;
+    let binding: Conversation["binding"];
     let state: ConversationState = "fresh";
-    if (saved) {
+    if (saved && connection.supportsResume !== false) {
       try {
         session = await control(connection, () => connection.resumeSession(saved, options.directory, bridge?.server));
         state = "resumed";
@@ -302,6 +382,22 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         if (rebindID || isUnresponsive(error)) throw error;
         requireValid(sessionID, generation);
         session = undefined;
+      }
+    }
+    if (session && state === "resumed") {
+      try {
+        requireValid(sessionID, generation);
+        const current = await options.store.get(sessionID);
+        requireValid(sessionID, generation);
+        if (current !== saved || await conversationRevision(options.store, sessionID) !== revision || connecting !== connectionPromise) throw abortError();
+        requireValid(sessionID, generation);
+        if (!rebindID) await trackWrite(sessionID, writeBinding({
+          sessionID, sessionId: session.sessionId, revision,
+          valid: () => valid(sessionID, generation) && connecting === connectionPromise,
+        }, "revision"));
+      } catch (error) {
+        void closeSession(connection, session.sessionId).catch(() => {});
+        throw error;
       }
     }
     if (!session) {
@@ -313,31 +409,53 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       const removal = tombstones.get(sessionID);
       if (removal) {
         const id = session.sessionId;
-        const write = removal.catch(() => {}).then(async () => {
+        const pendingBinding: NonNullable<Conversation["binding"]> = { state: "pending", removal, revision };
+        binding = pendingBinding;
+        const write = removal.then(async () => {
           if (valid(sessionID, generation) && conversations.get(sessionID)?.sessionId === id) {
-            await options.store.set(sessionID, id);
+            await writeBinding({
+              sessionID, sessionId: id, revision,
+              valid: () => valid(sessionID, generation) && connecting === connectionPromise && conversations.get(sessionID)?.sessionId === id,
+            }, "vacant");
             if (tombstones.get(sessionID) === removal) tombstones.delete(sessionID);
           }
         });
-        void trackWrite(sessionID, write).catch(() => {});
+        void trackWrite(sessionID, write).then(
+          () => { pendingBinding.state = "ready"; },
+          () => { pendingBinding.state = "failed"; },
+        );
       } else {
         try {
-          await trackWrite(sessionID, options.store.set(sessionID, session.sessionId));
+          if (await conversationRevision(options.store, sessionID) !== revision || !valid(sessionID, generation) || connecting !== connectionPromise) throw abortError();
+          await trackWrite(sessionID, writeBinding({
+            sessionID, sessionId: session.sessionId, revision,
+            valid: () => valid(sessionID, generation) && connecting === connectionPromise,
+          }, "revision"));
         } catch (error) {
           void closeSession(connection, session.sessionId).catch(() => {});
           throw error;
         }
       }
     }
+    try {
+      await requireAccount(sessionID, generation, accountGeneration);
+    } catch (error) {
+      void closeSession(connection, session.sessionId).catch(() => {});
+      throw error;
+    }
     if (!valid(sessionID, generation) || connecting !== connectionPromise) {
       void closeSession(connection, session.sessionId).catch(() => {});
       throw abortError();
     }
     reportModels(session);
-    if (state === "fresh") modeSessions.delete(sessionID);
+    if (state === "fresh") {
+      modeSessions.delete(sessionID);
+      emptySessions.set(sessionID, session.sessionId);
+    }
     const conversation: Conversation = {
       ...(bridge ? { bridge } : {}),
-      sessionID, sessionId: session.sessionId, connection, connectionKey: connectionPromise, model: session.currentModel, active: undefined,
+      ...(binding ? { binding } : {}),
+      sessionID, sessionId: session.sessionId, connection, connectionKey: connectionPromise, accountGeneration, model: session.currentModel, active: undefined,
     };
     if (connecting === connectionPromise) conversations.set(sessionID, conversation);
     return { conversation, state };
@@ -388,11 +506,41 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   }
 
   async function runTurn(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number, recovered = false): Promise<TurnResult> {
+    await retirements.get(request.sessionID);
     await drains.get(request.sessionID);
     requireValid(request.sessionID, generation);
     if (signal.aborted) throw abortError();
-    const existing = conversations.get(request.sessionID);
-    const rotate = existing && request.native && existing.connection.canRebind;
+    let existing = conversations.get(request.sessionID);
+    if (existing) {
+      const { current: account } = await readAccount(request.sessionID, generation);
+      if (conversations.get(request.sessionID) !== existing) throw abortError();
+      if (account !== existing.accountGeneration) {
+        if (existing.binding?.state === "pending") throw abortError();
+        conversations.delete(request.sessionID);
+        await closeSession(existing.connection, existing.sessionId);
+        existing = undefined;
+      }
+    }
+    if (existing) {
+      if (existing.binding?.state === "failed") throw abortError();
+      if (existing.binding?.state === "pending" && (tombstones.get(request.sessionID) !== existing.binding.removal || (request.native && existing.connection.canRebind))) throw abortError();
+      if (existing.binding?.state === "pending") {
+        const revision = await conversationRevision(options.store, request.sessionID);
+        requireValid(request.sessionID, generation);
+        if (revision !== existing.binding.revision || conversations.get(request.sessionID) !== existing || conversations.get(request.sessionID)?.binding?.state !== "pending" || tombstones.get(request.sessionID) !== existing.binding.removal) throw abortError();
+      }
+      if (existing.binding?.state !== "pending") {
+        const saved = await options.store.get(request.sessionID);
+        requireValid(request.sessionID, generation);
+        if (conversations.get(request.sessionID) !== existing) throw abortError();
+        if (saved !== existing.sessionId) {
+          conversations.delete(request.sessionID);
+          await closeSession(existing.connection, existing.sessionId);
+          existing = undefined;
+        }
+      }
+    }
+    const rotate = existing && request.native && existing.connection.canRebind && existing.connection.supportsResume !== false ? existing : undefined;
     const bridge = request.native && (!existing || rotate) ? await createBridge() : undefined;
     let ready = false;
     let deliveryStarted = false;
@@ -402,12 +550,16 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       if (signal.aborted) throw abortError();
       if (bridge && request.native) dispose = bridge.begin({ ...request.native, signal, ready: () => ready });
       if (rotate) {
-        await control(existing.connection, () => existing.connection.closeSession(existing.sessionId, "rebind"));
+        await control(rotate.connection, () => rotate.connection.closeSession(rotate.sessionId, "rebind"));
         requireValid(request.sessionID, generation);
-        if (conversations.get(request.sessionID) !== existing) throw abortError();
+        if (conversations.get(request.sessionID) !== rotate) throw abortError();
         conversations.delete(request.sessionID);
+        const saved = await options.store.get(request.sessionID);
+        requireValid(request.sessionID, generation);
+        if (saved !== rotate.sessionId) throw abortError();
+        await requireAccount(request.sessionID, generation, rotate.accountGeneration);
       }
-      const { conversation, state } = await openConversation(request.sessionID, generation, bridge, rotate ? existing.sessionId : undefined);
+      const { conversation, state } = await openConversation(request.sessionID, generation, bridge, rotate?.sessionId, rotate ? { value: rotate.accountGeneration } : undefined);
       return await promptConversation(request, {
         ...observer,
         beforePrompt() {
@@ -443,7 +595,10 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     controller.signal.addEventListener("abort", withdraw, { once: true });
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      observer.onConversation(state);
+      await requireAccount(request.sessionID, generation, conversation.accountGeneration);
+      const empty = emptySessions.get(request.sessionID) === conversation.sessionId;
+      const previousPlan = empty && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
+      observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan));
       if (request.slug !== conversation.model) {
         await control(conversation.connection, () => conversation.connection.setModel(conversation.sessionId, request.slug));
         conversation.model = request.slug;
@@ -460,8 +615,10 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         }
         await control(conversation.connection, () => select(conversation.sessionId, request.agent, readOnly));
       };
+      await requireAccount(request.sessionID, generation, conversation.accountGeneration);
       await confirmMode();
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+      await requireAccount(request.sessionID, generation, conversation.accountGeneration);
       const restore = await observer.beforePrompt();
       if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
       let parts = request.prompt;
@@ -469,24 +626,50 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       const relayed = new Set<string>();
       while (true) {
         try {
+          const version = await requireAccount(request.sessionID, generation, conversation.accountGeneration);
           await confirmMode();
+          requireAccountVersion(request.sessionID, generation, version, conversation.accountGeneration);
         } catch (error) {
           if (!result && restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
           throw error;
         }
         if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
         if (!result && observer.claimPages) {
-          parts = await observer.claimPages(controller.signal);
+          try {
+            parts = await observer.claimPages(controller.signal);
+            if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+            if (!parts.length) throw new Error("Page answer delivery could not be confirmed. Please resend if needed.");
+          } catch (error) {
+            if (restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
+            throw error;
+          }
+          let version: number;
+          try {
+            version = await requireAccount(request.sessionID, generation, conversation.accountGeneration);
+          } catch (error) {
+            if (restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
+            throw error;
+          }
+          try {
+            await confirmMode();
+            requireAccountVersion(request.sessionID, generation, version, conversation.accountGeneration);
+          } catch {
+            if (restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
+            throw new Error("Antigravity could not confirm its mode. The page answer was not sent. Please reply in chat.");
+          }
           if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
-          if (!parts.length) throw new Error("Page answer delivery could not be confirmed. Please resend if needed.");
         }
+        if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
         turn.state = "prompting";
         setReady(true);
-        const prompt = conversation.connection.prompt({
+        emptySessions.delete(request.sessionID);
+        const prompt = trackWork(conversation.connection.prompt({
           sessionId: conversation.sessionId,
+          ...(!result && previousPlan ? { previousPlan } : {}),
           parts,
           signal: controller.signal,
           onUpdate: (update) => {
+            if (update.kind === "tool-call" || update.kind === "tool-call-update") uncertainConnections.add(conversation.connection);
             if (conversation.active !== turn || controller.signal.aborted) return;
             if (conversation.bridge && "call" in update) {
               if (relay(update.call.rawInput, conversation.bridge.server.name)) relayed.add(update.call.toolCallId);
@@ -494,7 +677,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
             }
             observer.onUpdate(update);
           },
-        });
+        }));
         const current = await waitForPrompt(prompt, conversation, turn);
         setReady(false);
         await drainPermissions(turn.tasks);
@@ -523,26 +706,31 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   }
 
   return {
-    async listModels() {
-      const connection = await connect();
-      if (closed) throw abortError();
-      const session = await control(connection, () => connection.newSession(options.directory));
-      if (closed) {
-        void closeSession(connection, session.sessionId).catch(() => {});
-        throw abortError();
-      }
-      reportModels(session);
-      await closeSession(connection, session.sessionId);
-      return session.models;
+    listModels() {
+      return trackWork((async () => {
+        const connection = await connect();
+        if (closed) throw abortError();
+        const session = await control(connection, () => connection.newSession(options.directory));
+        if (closed) {
+          void closeSession(connection, session.sessionId).catch(() => {});
+          throw abortError();
+        }
+        reportModels(session);
+        await closeSession(connection, session.sessionId);
+        return session.models;
+      })());
     },
     run(request, observer, signal) {
       if (closed) return Promise.reject(abortError());
       const generation = generations.get(request.sessionID) ?? 0;
       const previous = queues.get(request.sessionID) ?? Promise.resolve();
-      const result = previous.then(() => runTurn(request, observer, signal, generation));
+      const result = trackWork(previous.then(() => runTurn(request, observer, signal, generation)));
       const tail = result.then(() => {}, () => {}).then(async () => { await drains.get(request.sessionID); });
       queues.set(request.sessionID, tail);
-      void tail.then(() => { if (queues.get(request.sessionID) === tail) queues.delete(request.sessionID); });
+      void tail.then(() => {
+        if (queues.get(request.sessionID) === tail) queues.delete(request.sessionID);
+        maybeRetire();
+      });
       const callbacks = invalidations.get(request.sessionID) ?? new Set<() => void>();
       invalidations.set(request.sessionID, callbacks);
       let invalidate!: () => void;
@@ -553,28 +741,53 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         if (callbacks.size === 0 && invalidations.get(request.sessionID) === callbacks) invalidations.delete(request.sessionID);
       });
     },
-    async remove(sessionID) {
-      modeSessions.delete(sessionID);
-      generations.set(sessionID, (generations.get(sessionID) ?? 0) + 1);
-      for (const invalidate of invalidations.get(sessionID) ?? []) invalidate();
-      invalidations.delete(sessionID);
-      queues.delete(sessionID);
-      const conversation = conversations.get(sessionID);
-      conversations.delete(sessionID);
-      if (conversation?.active) stopTurn(conversation.active);
-      if (conversation?.bridge) await closeBridge(conversation.bridge);
-      let failure: unknown;
-      if (conversation) {
-        try {
-          await closeSession(conversation.connection, conversation.sessionId);
-        } catch (error) {
-          failure = error;
+    remove(sessionID) {
+      const previousRetirement = retirements.get(sessionID);
+      let resolveBarrier!: () => void;
+      let rejectBarrier!: (error: unknown) => void;
+      const barrier = new Promise<void>((resolve, reject) => { resolveBarrier = resolve; rejectBarrier = reject; });
+      retirements.set(sessionID, barrier);
+      void barrier.catch(() => {});
+      const result = trackWork((async () => {
+        modeSessions.delete(sessionID);
+        emptySessions.delete(sessionID);
+        generations.set(sessionID, (generations.get(sessionID) ?? 0) + 1);
+        for (const invalidate of invalidations.get(sessionID) ?? []) invalidate();
+        invalidations.delete(sessionID);
+        queues.delete(sessionID);
+        const conversation = conversations.get(sessionID);
+        conversations.delete(sessionID);
+        if (conversation?.active) stopTurn(conversation.active);
+        await previousRetirement;
+        await Promise.allSettled([...(writes.get(sessionID) ?? [])]);
+        const retiredRevision = await conversationRevision(options.store, sessionID);
+        const retiredID = await options.store.get(sessionID);
+        if (conversation?.bridge) await closeBridge(conversation.bridge);
+        let failure: unknown;
+        let sessionClosed = false;
+        if (conversation) {
+          try {
+            sessionClosed = await closeSession(conversation.connection, conversation.sessionId);
+          } catch (error) {
+            failure = error;
+          }
         }
-      }
-      await Promise.allSettled([...(writes.get(sessionID) ?? [])]);
-      await tombstones.get(sessionID)?.catch(() => {});
-      await options.store.remove(sessionID);
-      if (failure !== undefined) throw failure;
+        await tombstones.get(sessionID)?.catch(() => {});
+        if (!conversation || retiredID === conversation.sessionId) {
+          if (options.store.removeIfRevision) await options.store.removeIfRevision(sessionID, retiredRevision);
+          else if (await conversationRevision(options.store, sessionID) === retiredRevision) await options.store.remove(sessionID);
+        }
+        if (conversation) retireWhenIdle = sessionClosed;
+        if (failure !== undefined) throw failure;
+      })());
+      void result.then(
+        () => {
+          if (retirements.get(sessionID) === barrier) retirements.delete(sessionID);
+          resolveBarrier();
+        },
+        (error: unknown) => { rejectBarrier(error); },
+      );
+      return result;
     },
     close() {
       if (closing) return closing;

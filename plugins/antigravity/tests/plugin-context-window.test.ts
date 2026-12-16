@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import type { LanguageModelV3 } from "@ai-sdk/provider";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,11 @@ const models = [
   { slug: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
 ];
 const cleanups: (() => Promise<void> | void)[] = [];
+const connections: NonNullable<FakeContextOptions["sharedConnections"]> = [];
+beforeEach(() => {
+  Reflect.deleteProperty(globalThis, Symbol.for("openchamber.antigravity.provider-connection"));
+  connections.length = 0;
+});
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
 const WAIT_TIMEOUT_MS = 5000;
@@ -31,7 +36,7 @@ async function waitFor(condition: () => boolean, description: string): Promise<v
 }
 
 async function start(windows: Record<string, number> = {}, sharedStorage?: NonNullable<FakeContextOptions["sharedStorage"]>, selectedModel = modelID) {
-  const fake = createFakeContext({ directory: tmpdir(), seed: { models, contextWindows: windows }, ...(sharedStorage ? { sharedStorage } : {}), replayOnReload: true });
+  const fake = createFakeContext({ directory: tmpdir(), seed: { models, contextWindows: windows }, ...(sharedStorage ? { sharedStorage, sharedConnections: connections } : {}), replayOnReload: true });
   const warnings: string[] = [];
   const cleanup = await createPlugin({
     env: { PATH: process.env.PATH, OPENCODE_ANTIGRAVITY_PATH: binary }, platform: process.platform,

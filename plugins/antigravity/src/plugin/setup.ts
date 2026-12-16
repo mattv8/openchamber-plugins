@@ -15,13 +15,14 @@ import { allowsTodos, isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
-import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
+import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, previousPlan, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const PLUGIN_ID = "openchamber.antigravity";
 const MODELS_KEY = "models";
 const WINDOWS_KEY = "contextWindows";
 const SESSION_DELETED = "session.deleted";
+const SESSION_MOVED = "session.moved";
 const SAVE_FAILED_MESSAGE = "Could not save the Antigravity model list.";
 const SAVE_WINDOWS_FAILED_MESSAGE = "Could not save the Antigravity context windows.";
 const RELOAD_WINDOWS_FAILED_MESSAGE = "Could not reload the Antigravity provider.";
@@ -167,7 +168,10 @@ async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: strin
     pending = [];
   }
   const records = await storedRecords(ctx, sessionID);
-  return submittedInput(messages, records, pending, pageCandidates(messages, records));
+  const input = submittedInput(messages, records, pending, pageCandidates(messages, records));
+  if (!input?.messageIDs.length) return input;
+  const plan = previousPlan(records, messages, { sessionID, directory: ctx.location.directory });
+  return plan ? { ...input, previousPlan: plan } : input;
 }
 
 // The ids leave the outbox only here, durably, once the agent is about to be prompted. A failed write stops the turn.
@@ -233,26 +237,31 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
   ];
 }
 
-function deletedSessionID(data: unknown): string | undefined {
+function retiredSessionID(data: unknown, moved: boolean, directory: string): string | undefined {
   if (typeof data !== "object" || data === null || !("sessionID" in data)) return undefined;
+  if (moved) {
+    if (!("location" in data) || !data.location || typeof data.location !== "object" || !("directory" in data.location)) return;
+    if (typeof data.location.directory !== "string" || data.location.directory === directory) return;
+  }
   return typeof data.sessionID === "string" ? data.sessionID : undefined;
 }
 
-async function removeDeletedSessions(events: AsyncIterator<{ readonly data: unknown }>, layer: SessionLayer, inputs: InputState): Promise<void> {
+async function retireSessions(events: AsyncIterator<{ readonly type: string; readonly data: unknown }>, layer: SessionLayer, inputs: InputState, directory: string): Promise<void> {
   for (let next = await events.next(); !next.done; next = await events.next()) {
-    const sessionID = deletedSessionID(next.value.data);
+    const sessionID = retiredSessionID(next.value.data, next.value.type === SESSION_MOVED, directory);
     if (sessionID === undefined) continue;
     inputs.registry.forget(sessionID);
     inputs.context.forget(sessionID);
-    await layer.remove(sessionID).catch(() => undefined);
-    await inputs.outbox.forget(sessionID);
+    // Each store orders its own work per session. Keep the event feed moving if storage stalls.
+    void quietly(() => layer.remove(sessionID));
+    if (next.value.type === SESSION_DELETED) void quietly(() => inputs.outbox.forget(sessionID));
   }
 }
 
 // Returns a stop function that only asks the event feed to finish: cleanup never waits for the removal loop.
-function watchDeletedSessions(ctx: PluginContext, layer: SessionLayer, inputs: InputState): () => void {
-  const events = ctx.event.subscribe({ types: [SESSION_DELETED] })[Symbol.asyncIterator]();
-  void removeDeletedSessions(events, layer, inputs).catch(() => undefined);
+function watchSessions(ctx: PluginContext, layer: SessionLayer, inputs: InputState): () => void {
+  const events = ctx.event.subscribe({ types: [SESSION_DELETED, SESSION_MOVED] })[Symbol.asyncIterator]();
+  void retireSessions(events, layer, inputs, ctx.location.directory).catch(() => undefined);
   return () => { void quietly(async () => { await events.return?.(); }); };
 }
 
@@ -352,7 +361,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
       shell: runtime.env.SHELL || (runtime.platform === "win32" ? "powershell.exe" : "/bin/sh"),
       rules,
     }, { warn: runtime.warn }),
-    store: createConversationStore(ctx.storage),
+    store: createConversationStore(ctx.storage, ctx.location.directory),
     onModels: createModelSink(ctx, state, runtime.warn, connection),
   });
   const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker() };
@@ -391,7 +400,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
     await closeLayer(layer, runtime.warn);
     throw error;
   }
-  const stopWatching = watchDeletedSessions(ctx, layer, inputs);
+  const stopWatching = watchSessions(ctx, layer, inputs);
   return once(async () => {
     connection.close();
     discovery.stop();

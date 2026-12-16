@@ -1,6 +1,7 @@
 import type { ConnectionInfo, PluginContext, Registration } from "./host.js";
 import { PROVIDER_ID, PROVIDER_NAME } from "./catalog.js";
 import { LOG_PREFIX } from "./model-discovery.js";
+import { noteConnection } from "./conversation-store.js";
 
 export const METHOD_ID = "cli";
 export const STORAGE_KEY = "providerConnected";
@@ -18,6 +19,7 @@ interface SharedState {
   lock: Promise<void>;
   reservation: Promise<void> | undefined;
   connectionSeen: boolean;
+  observedConnection?: "active" | "removed";
   abandoned: boolean;
   reportCounter: number;
   instances: Set<Instance>;
@@ -233,6 +235,14 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     }
   };
   type Outcome = { readonly active?: ConnectionInfo; readonly connectFailed?: true; readonly abandoned?: true };
+  function observeConnection(state: "active" | "removed") {
+    if (shared.observedConnection === state) return;
+    shared.observedConnection = state;
+    void noteConnection(options.storage, state).catch(() => {
+      if (shared.observedConnection === state) delete shared.observedConnection;
+      warnOnce(STORAGE_WARNING);
+    });
+  }
   const attempt = async (): Promise<Outcome> => {
     if (!integration || !ready()) return {};
     if (shared.reservation) {
@@ -248,10 +258,12 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
     if (!ready()) return {};
     const { record, active } = reads.value;
     if (active) {
+      observeConnection("active");
       if (record !== true) void saveFlag();
       return { active };
     }
     if (shared.connectionSeen || record === true) {
+      observeConnection("removed");
       if (shared.connectionSeen && record !== true) void saveFlag();
       return {};
     }
@@ -347,6 +359,7 @@ export function createProviderConnection(options: ProviderConnectionOptions): Pr
       }
     },
     signInNeeded: async (message) => {
+      void noteConnection(options.storage, "auth-required").catch(() => warnOnce(STORAGE_WARNING));
       if (!ready() || !integration) return;
       latestReport = ++shared.reportCounter;
       await pendingReload;

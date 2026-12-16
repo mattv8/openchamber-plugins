@@ -470,6 +470,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
           const capable = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/tool-settlement"))?.value === true;
           const request: TurnRequest = {
             sessionID, agent, slug: resolved, prompt: selectedInput.parts,
+            ...(selectedInput.previousPlan && agent === "build" ? { previousPlan: selectedInput.previousPlan } : {}),
             ...(capable ? { native: {
               tools: (options.tools ?? []).filter(tool => tool.type === "function"),
               emit(part) {
@@ -493,8 +494,8 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
               }
               return parts;
             } } : {}),
-            onConversation(state) {
-              if (!cancelled && !ended && state === "fresh" && hasEarlierTurns(options)) {
+            onConversation(state, includesPlan) {
+              if (!cancelled && !ended && state === "fresh" && !includesPlan && hasEarlierTurns(options)) {
                 try {
                   emit([{ type: "text-start", id: "fresh-notice" }, { type: "text-delta", id: "fresh-notice", delta: `${FRESH_NOTICE}\n\n` }, { type: "text-end", id: "fresh-notice" }]);
                 } catch (error) {
