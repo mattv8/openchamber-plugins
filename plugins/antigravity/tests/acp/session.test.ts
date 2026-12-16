@@ -510,6 +510,102 @@ test("overlapping removals retain the first retirement barrier", async () => {
   await layer.close();
 });
 
+test("a failed retirement read can be retried while turns remain blocked", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, string>();
+  const failure = new Error("read failed");
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  let readState: "normal" | "fail" | "wait" = "normal";
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => {
+        if (readState === "fail") { readState = "normal"; throw failure; }
+        if (readState === "wait") { entered.resolve(); await release.promise; readState = "normal"; }
+        return stored.get(id);
+      },
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => { stored.delete(id); },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  readState = "fail";
+  expect(await layer.remove("a").catch((error: unknown) => error)).toBe(failure);
+  expect(await layer.run(request("a"), observer(), signal()).catch((error: unknown) => error)).toBe(failure);
+  readState = "wait";
+  const retry = layer.remove("a");
+  const retryResult = retry.catch((error: unknown) => error);
+  const next = layer.run(request("a"), observer(), signal()).catch((error: unknown) => error);
+  expect(await Promise.race([entered.promise.then(() => "entered"), retryResult])).toBe("entered");
+  expect(connection.prompts).toHaveLength(1);
+  release.resolve();
+  expect(await retryResult).toBeUndefined();
+  await tick();
+  connection.prompts[1]!.response.resolve(result);
+  await next;
+  expect(connection.calls).not.toContain("resume acp-1");
+  await layer.close();
+});
+
+test("retrying a failed removal preserves a newer conversation binding", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, unknown>();
+  const failure = new Error("remove failed");
+  let failRemoval = true;
+  const storage: PluginContext["storage"] = {
+    async get(key) { return stored.get(key) as Awaited<ReturnType<PluginContext["storage"]["get"]>>; },
+    async set(key, value) { stored.set(key, value); },
+    async remove(key) {
+      if (failRemoval) { failRemoval = false; throw failure; }
+      stored.delete(key);
+    },
+  };
+  const store = createConversationStore(storage, "/repo");
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection, store,
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  expect(await layer.remove("a").catch((error: unknown) => error)).toBe(failure);
+  await store.set("a", "new-owner");
+  await layer.remove("a");
+  expect(await store.get("a")).toBe("new-owner");
+  await layer.close();
+});
+
+test("retrying a failed removal deletes the original binding", async () => {
+  const connection = new FakeConnection();
+  let closes = 0;
+  connection.closeSession = async () => {
+    if (++closes > 1) throw new AgentFailure("unresponsive", "already closed");
+  };
+  const stored = new Map<string, string>();
+  let failRemoval = true;
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { stored.set(id, value); },
+      remove: async (id) => {
+        if (failRemoval) { failRemoval = false; throw new Error("remove failed"); }
+        stored.delete(id);
+      },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  });
+  const first = layer.run(request("a"), observer(), signal());
+  await tick(); connection.prompts[0]!.response.resolve(result); await first;
+  await expect(layer.remove("a")).rejects.toThrow("remove failed");
+  await layer.remove("a");
+  expect(stored.has("a")).toBe(false);
+  expect(closes).toBe(1);
+  await layer.close();
+});
+
 test("retirement does not delete a newer binding written while close is pending", async () => {
   const values = new Map<string, unknown>();
   const storage: PluginContext["storage"] = {
