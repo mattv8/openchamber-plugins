@@ -10,10 +10,12 @@ import { replaceToolRunsWithText } from "./handoff.js";
 import { AGENT_HEADER, createLanguageModel, INPUT_OPTION, KIND_HEADER } from "./language-model.js";
 import { LOG_PREFIX, startModelDiscovery, type ModelDiscovery } from "./model-discovery.js";
 import { createPermissionBridge } from "./permission-bridge.js";
+import { createPageAnswers } from "./page-answers.js";
+import { isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
-import { createInputRegistry, createOutbox, firstSubmittedText, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
+import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const PLUGIN_ID = "openchamber.antigravity";
@@ -162,22 +164,22 @@ async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: strin
     await outbox.track(sessionID);
     pending = await outbox.pending(sessionID);
   } catch {
-    // Without the outbox nothing can be told apart from history, so the request sends nothing.
-    return undefined;
+    pending = [];
   }
-  return submittedInput(messages, await storedRecords(ctx, sessionID), pending);
+  const records = await storedRecords(ctx, sessionID);
+  return submittedInput(messages, records, pending, pageCandidates(messages, records));
 }
 
 // The ids leave the outbox only here, durably, once the agent is about to be prompted. A failed write stops the turn.
-async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: readonly string[]): Promise<void> {
+async function recordHandover(outbox: Outbox, sessionID: string, messageIDs: readonly string[]) {
   try {
-    await outbox.handedOver(sessionID, messageIDs);
+    return await outbox.handedOver(sessionID, messageIDs);
   } catch {
     throw new DeliveryNotRecorded();
   }
 }
 
-function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, connection: ProviderConnection): RegistrationStep[] {
+function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionLayer, inputs: InputState, saveWindow: ReturnType<typeof createWindowSink>, connection: ProviderConnection, pageAnswers: ReturnType<typeof createPageAnswers>): RegistrationStep[] {
   return [
     () => ctx.aisdk.hook("sdk", (input) => {
       if (!state.owned || input.package !== SDK_PACKAGE) return;
@@ -189,6 +191,7 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
           groups: () => state.groups,
           takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
           beforeSend: (sessionID, messageIDs) => recordHandover(inputs.outbox, sessionID, messageIDs),
+          pageAnswers,
         }),
       };
     }, HOOK_SCOPE),
@@ -334,16 +337,19 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
   const state: ProviderState = { models, groups: groupModels(models), windows, offeredWindows: new Map(), owned: false };
   const connection = createProviderConnection({ integration: ctx.integration, storage: ctx.storage, warn: runtime.warn, isOwned: () => state.owned });
   const binary = (): string | undefined => resolveBinary(runtime);
+  const rules = async (agentID: string, sessionID: string) => [
+    ...((await ctx.agent.get({ agentID, location: { directory: ctx.location.directory } })).data.permissions ?? []),
+    ...((await ctx.session.get({ sessionID })).permissions ?? []),
+  ];
   const layer = createSessionLayer({
+    warn: runtime.warn,
+    readOnly: async (agent, sessionID) => isReadOnly(await rules(agent, sessionID)),
     directory: ctx.location.directory,
-    connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission }),
+    connect: ({ permission }) => startAgent({ binary: binary(), cwd: ctx.location.directory, env: runtime.env, clientVersion: PLUGIN_VERSION, permission, warn: runtime.warn }),
     askPermission: createPermissionBridge(ctx.permission, {
       paths: { directory: ctx.location.directory, projectDirectory: ctx.location.project.directory, home: runtime.homedir },
       shell: runtime.env.SHELL || (runtime.platform === "win32" ? "powershell.exe" : "/bin/sh"),
-      rules: async (agentID, sessionID) => [
-        ...((await ctx.agent.get({ agentID, location: { directory: ctx.location.directory } })).data.permissions ?? []),
-        ...((await ctx.session.get({ sessionID })).permissions ?? []),
-      ],
+      rules,
     }, { warn: runtime.warn }),
     store: createConversationStore(ctx.storage),
     onModels: createModelSink(ctx, state, runtime.warn, connection),
@@ -376,7 +382,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
           });
         }
       }),
-      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection),
+      ...registerHooks(ctx, state, layer, inputs, saveWindow, connection, createPageAnswers(runtime.env)),
     ], () => connection.close());
   } catch (error: unknown) {
     connection.close();

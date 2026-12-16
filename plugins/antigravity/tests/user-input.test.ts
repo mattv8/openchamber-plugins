@@ -1,12 +1,45 @@
 import { expect, test } from "bun:test";
 import type { PluginContext } from "../src/plugin/host.js";
 import { createInputRegistry, createOutbox, firstSubmittedText, submittedInput, type RequestMessage } from "../src/plugin/user-input.js";
+import * as userInput from "../src/plugin/user-input.js";
 import type { PromptPart } from "../src/plugin/types.js";
 
 type StorageValue = Parameters<PluginContext["storage"]["set"]>[1];
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const OUTBOX_KEY = "outbox:s1";
+
+test("page candidates come only from matching synthetic records in the incoming slice", () => {
+  const records = [
+    { id: "old", type: "synthetic", text: "old", metadata: { source: "openchamber-page-answer", callId: "old-call", outcome: "answered" } },
+    { id: "page", type: "synthetic", text: "hello", metadata: { source: "openchamber-page-answer", callId: "call", outcome: "answered" } },
+    { id: "bad", type: "synthetic", text: "bad", metadata: { source: "openchamber-page-answer", callId: "bad", outcome: "ui-not-drawn" } },
+  ];
+  const requests = [message("old"), message("reply", "assistant"), message("page"), message("bad")];
+  expect(userInput.pageCandidates(requests, records)).toEqual([{ messageID: "page", callID: "call", sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824" }]);
+});
+
+test("duplicate page calls or request IDs fail closed", () => {
+  const page = (id: string) => ({ id, type: "synthetic", text: id, metadata: { source: "openchamber-page-answer", callId: "same", outcome: "declined" } });
+  expect(userInput.pageCandidates([message("a"), message("b")], [page("a"), page("b")])).toEqual([]);
+  expect(userInput.pageCandidates([message("a"), message("a")], [page("a")])).toEqual([]);
+});
+
+test("conflicting page IDs and calls do not suppress unrelated answers", () => {
+  const page = (id: string, callId: string) => ({ id, type: "synthetic", text: id, metadata: { source: "openchamber-page-answer", callId, outcome: "answered" } });
+  const records = [page("a", "shared"), page("b", "shared"), page("duplicate", "d"), page("valid", "v")];
+  const requests = [message("a"), message("b"), message("duplicate"), message("duplicate"), message("valid")];
+  expect(userInput.pageCandidates(requests, records).map((answer) => answer.messageID)).toEqual(["valid"]);
+});
+
+test("more than 50 unique page candidates are retained for batching", () => {
+  const records = Array.from({ length: 101 }, (_, index) => ({
+    id: `m${index}`, type: "synthetic", text: `answer ${index}`,
+    metadata: { source: "openchamber-page-answer", callId: `c${index}`, outcome: "answered" },
+  }));
+  expect(userInput.pageCandidates(records.map((record) => message(record.id)), records).map((answer) => answer.messageID))
+    .toEqual(records.map((record) => record.id));
+});
 
 function message(id: string | undefined, role = "user"): RequestMessage {
   return id === undefined ? { role } : { id, role };
@@ -444,6 +477,62 @@ test("two outboxes over one storage: a stale snapshot cannot resurrect a handed-
   await a.submitted("s1", "N");
   expect(values.get(OUTBOX_KEY)).toEqual(["N"]);
   expect(await a.pending("s1")).toEqual(["N"]);
+});
+
+test("a failed final mode check restores only unsent messages before newer submissions", async () => {
+  const { storage } = memoryStorage();
+  const outbox = createOutbox(storage);
+  await outbox.track("s1");
+  await outbox.submitted("s1", "first");
+  const restore = await outbox.handedOver("s1", ["first"]);
+  await outbox.submitted("s1", "later");
+  await restore();
+  expect(await createOutbox(storage).pending("s1")).toEqual(["first", "later"]);
+  const stale = await outbox.handedOver("s1", ["first"]);
+  await outbox.clear("s1");
+  await stale();
+  expect(await outbox.pending("s1")).toEqual([]);
+});
+
+test("rollback restores an evicted session alongside later stored submissions", async () => {
+  const { storage } = memoryStorage();
+  const outbox = createOutbox(storage, { sessionLimit: 1 });
+  await outbox.track("s1");
+  await outbox.submitted("s1", "first");
+  const restore = await outbox.handedOver("s1", ["first"]);
+  await outbox.track("s2");
+  await createOutbox(storage).submitted("s1", "later");
+  await restore();
+  expect(await createOutbox(storage).pending("s1")).toEqual(["first", "later"]);
+});
+
+test("clear and forget invalidate rollback after eviction", async () => {
+  for (const action of ["clear", "forget"] as const) {
+    const { storage } = memoryStorage();
+    const outbox = createOutbox(storage, { sessionLimit: 1 });
+    await outbox.track("s1");
+    await outbox.submitted("s1", "first");
+    const restore = await outbox.handedOver("s1", ["first"]);
+    await outbox.submitted("s1", "later");
+    await outbox.track("s2");
+    await outbox[action]("s1");
+    await restore();
+    expect(await outbox.pending("s1")).toEqual([]);
+  }
+});
+
+test("a newer handover invalidates an evicted rollback", async () => {
+  const { storage } = memoryStorage();
+  const outbox = createOutbox(storage, { sessionLimit: 1 });
+  await outbox.track("s1");
+  await outbox.submitted("s1", "first");
+  const stale = await outbox.handedOver("s1", ["first"]);
+  await outbox.track("s2");
+  await outbox.submitted("s1", "later");
+  const restore = await outbox.handedOver("s1", ["later"]);
+  await stale();
+  await restore();
+  expect(await outbox.pending("s1")).toEqual(["later"]);
 });
 
 test("a handedOver of an id that is already gone rejects without writing", async () => {

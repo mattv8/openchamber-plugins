@@ -3,6 +3,8 @@ import type { LanguageModelV3CallOptions, LanguageModelV3StreamPart } from "@ai-
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { AUTH_REQUIRED_HINT, EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/acp/failure.js";
 import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
@@ -41,6 +43,8 @@ interface StartOptions {
   readonly existingConnection?: boolean;
   readonly withoutIntegration?: boolean;
   readonly removedConnection?: boolean;
+  readonly callbackURL?: string;
+  readonly callbackToken?: string;
 }
 interface Started { readonly fake: FakeContext; readonly logPath: string; readonly warnings: string[]; readonly cleanup: Cleanup | undefined }
 
@@ -84,6 +88,7 @@ function runtimeFor(options: StartOptions, logPath: string, statePath: string, w
     env: {
       PATH: process.env.PATH,
       OPENCODE_ANTIGRAVITY_PATH: FIXTURE,
+      ...(options.callbackURL ? { OPENCHAMBER_AGENT_TOOL_URL: options.callbackURL, OPENCHAMBER_AGENT_TOOL_TOKEN: options.callbackToken } : {}),
       FAKE_AGY_LOG: logPath,
       FAKE_AGY_STATE: statePath,
       ...(options.agentMode === undefined ? {} : { FAKE_AGY_MODE: options.agentMode }),
@@ -573,6 +578,42 @@ test("a request whose only new message is synthetic sends nothing and says so", 
   noticeOnly(await runTurn(model, await offerTurn(fake, records, messages), userPrompt("summarize")));
   expect(await readRecords(logPath)).toEqual([]);
   expect(fake.storage.has(CONVERSATION_KEY)).toBe(false);
+});
+
+test("a verified page answer survives outbox storage failure and a consumed replay is not sent", async () => {
+  let claimed = false;
+  const token = randomUUID();
+  const modes: string[] = [];
+  const server = createServer((request, response) => {
+    if (request.headers.authorization !== `Bearer ${token}`) { response.writeHead(401); response.end(); return; }
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString()) as { pageAnswer: { mode: string; sessionID: string; answers: { messageID: string }[] } };
+      modes.push(body.pageAnswer.mode);
+      const status = claimed ? "consumed" : body.pageAnswer.mode === "verify" ? "verified" : "claimed";
+      if (status === "claimed") claimed = true;
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ results: body.pageAnswer.answers.map(({ messageID }) => ({ messageID, status })) }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("listener missing");
+  const { fake, logPath } = await start({ cache: CACHE, callbackURL: `http://127.0.0.1:${address.port}/api/openchamber/agent-tool`, callbackToken: token });
+  const model = await openModel(fake);
+  fake.failWrites(OUTBOX_KEY);
+  const records = [{ id: "page", type: "synthetic", text: "selected blue", metadata: { source: "openchamber-page-answer", callId: "call", outcome: "answered" } }];
+  const messages: Messages = [requestMessage("page", "user", "selected blue")];
+  await runTurn(model, await offerTurn(fake, records, messages), userPrompt("ignored"));
+  const log = await readRecords(logPath);
+  expect(JSON.stringify(promptRecord(log)?.params)).toContain("selected blue");
+  expect(JSON.stringify(log)).not.toContain(token);
+  const replay = await runTurn(model, await offerTurn(fake, records, messages), userPrompt("ignored"));
+  expect(textOf(replay)).toContain("could not be confirmed");
+  expect(await promptCount(logPath)).toBe(1);
+  expect(modes).toEqual(["verify", "claim", "verify"]);
 });
 
 test("a failed session read sends nothing and says so", async () => {

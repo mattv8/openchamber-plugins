@@ -14,7 +14,7 @@ test("streams a turn through an ACP child", async () => {
   const log = join(dir, "log");
   const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, OPENCODE_SECRET: "secret", OPENCHAMBER_TOKEN: "secret" }, clientVersion: "test", permission: async () => ({ outcome: { outcome: "cancelled" } }) });
   try {
-    const session = await agent.newSession(dir);
+    const session = await agent.newSession(dir, { type: "http", name: "unavailable", url: "http://127.0.0.1:1/mcp", headers: [] });
     expect(session.models[0]).toEqual({ slug: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" });
     await agent.setModel(session.sessionId, "gemini-4-neon-low");
     const updates: AgentUpdate[] = [];
@@ -26,6 +26,7 @@ test("streams a turn through an ACP child", async () => {
     expect(result.contextWindow).toBe(1_000_000);
     expect(result.usage).toEqual({ output: 5, thought: 2 });
     const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.find((record: { method: string }) => record.method === "session/new").params.mcpServers).toEqual([]);
     expect(records.some((record: { method: string }) => record.method === "session/set_model")).toBe(true);
     expect(records.find((record: { method: string }) => record.method === "initialize").params.clientInfo).toEqual({ name: "openchamber-antigravity", version: "test" });
     const capabilities = records.find((record: { method: string }) => record.method === "initialize").params.clientCapabilities;
@@ -37,6 +38,38 @@ test("streams a turn through an ACP child", async () => {
     await agent.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("preserves the captured MCP permission request over ACP", async () => {
+  const requests: unknown[] = [];
+  const warnings: string[] = [];
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", warn: (message) => { warnings.push(message); }, permission: async (request) => {
+    requests.push(request);
+    return { outcome: { outcome: "cancelled" } };
+  } });
+  try {
+    const session = await agent.newSession(tmpdir());
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[permission-mcp]" }], signal: new AbortController().signal, onUpdate: () => {} });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      sessionId: session.sessionId,
+      toolCall: {
+        name: "call_mcp_tool",
+        rawInput: { Arguments: {}, ServerName: "opencode", ToolName: "demo_marker" },
+      },
+    });
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[permission-mcp] [conflict]" }], signal: new AbortController().signal, onUpdate: () => {} });
+    expect(requests).toHaveLength(1);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).not.toMatch(/unexpected|demo_marker|opencode/i);
+  } finally { await agent.close(); }
+});
+
+test("advertises HTTP support without close or resume capabilities", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "http-only" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    expect(agent).toMatchObject({ supportsHttp: true, canRebind: false });
+  } finally { await agent.close(); }
 });
 
 test("returns the last usage size and clamps usage, or leaves it absent", async () => {

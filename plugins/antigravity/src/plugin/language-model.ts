@@ -4,7 +4,8 @@ import { PROVIDER_ID, resolveSlug } from "./catalog.js";
 import type { ModelGroup } from "./catalog.js";
 import { toolNameForKind } from "./tool-name.js";
 import { TurnDeclined } from "./types.js";
-import type { AgentUpdate, SessionLayer, SubmittedInput, ToolCallReport, TurnResult } from "./types.js";
+import type { AgentUpdate, PageAnswer, PromptPart, SessionLayer, SubmittedInput, ToolCallReport, TurnObserver, TurnRequest, TurnResult } from "./types.js";
+import type { Result as PageResult } from "./page-answers.js";
 
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-openchamber-antigravity-kind";
@@ -12,6 +13,7 @@ export const AGENT_HEADER = "x-openchamber-antigravity-agent";
 export const INPUT_OPTION = "openchamberAntigravityInput";
 export const MISSING_AGENT_MESSAGE = "Antigravity could not tell which agent is running this turn.";
 export const NO_INPUT_NOTICE = "_Antigravity only answers messages you send. It did not see the last update in this session._";
+export const PAGE_FAILURE_NOTICE = "_Page answer delivery could not be confirmed. Please resend if needed._";
 export const REFUSAL_MESSAGE = "Antigravity models only answer chat messages. Pick a different Small Model in Settings → Sessions.";
 export const FRESH_NOTICE = "_Antigravity has not seen the earlier messages in this session. Repeat anything it needs to know._";
 export const DECLINED_NOTICE = "_Stopped because a permission request was declined._";
@@ -36,7 +38,52 @@ export interface Dependencies {
   /** The submitted input offered for this session under this token; undefined when missing, unknown, taken, or offered for another session. */
   readonly takeInput: (token: string | undefined, sessionID: string) => SubmittedInput | undefined;
   /** Awaited just before this request's messages are handed to the agent. A rejection stops the turn before anything is sent. */
-  readonly beforeSend: (sessionID: string, messageIDs: readonly string[]) => Promise<void>;
+  readonly beforeSend: (sessionID: string, messageIDs: readonly string[]) => ReturnType<TurnObserver["beforePrompt"]>;
+  readonly pageAnswers?: (mode: "verify" | "claim", sessionID: string, answers: readonly PageAnswer[], signal?: AbortSignal) => Promise<readonly PageResult[]>;
+}
+
+const PAGE_BATCH_SIZE = 50;
+
+async function pageBatches(
+  callback: Dependencies["pageAnswers"],
+  request: { mode: "verify" | "claim"; sessionID: string; answers: readonly PageAnswer[]; signal?: AbortSignal },
+): Promise<{ ids: Set<string>; failed: boolean }> {
+  const ids = new Set<string>();
+  let failed = false;
+  const positive = request.mode === "verify" ? "verified" : "claimed";
+  for (let index = 0; index < request.answers.length; index += PAGE_BATCH_SIZE) {
+    if (request.signal?.aborted) { failed = true; break; }
+    const batch = request.answers.slice(index, index + PAGE_BATCH_SIZE);
+    try {
+      if (!callback) throw new Error("Page callback unavailable");
+      const results = await callback(request.mode, request.sessionID, batch, request.signal);
+      if (results.length !== batch.length || results.some((result, position) =>
+        result.messageID !== batch[position]?.messageID || ![positive, "consumed", "unmatched"].includes(result.status))) {
+        throw new Error("Invalid page callback response");
+      }
+      for (const result of results) {
+        if (result.status === positive) ids.add(result.messageID);
+        else if (result.status === "consumed" || request.mode === "claim") failed = true;
+      }
+    } catch {
+      failed = true;
+    }
+  }
+  return { ids, failed };
+}
+
+function selectPages(input: SubmittedInput, ids: ReadonlySet<string>): SubmittedInput {
+  const pages = input.pages ?? [];
+  const pageByIndex = new Map(pages.map((page) => [page.partIndex, page]));
+  const selected: PromptPart[] = [];
+  const retained: NonNullable<SubmittedInput["pages"]>[number][] = [];
+  for (const [index, part] of input.parts.entries()) {
+    const page = pageByIndex.get(index);
+    if (page && !ids.has(page.answer.messageID)) continue;
+    if (page) retained.push({ answer: page.answer, partIndex: selected.length });
+    selected.push(part);
+  }
+  return { ...input, parts: selected, pages: retained };
 }
 
 export function hasEarlierTurns(options: LanguageModelV3CallOptions): boolean {
@@ -196,6 +243,7 @@ function formatToolBody(writer: ResultWriter, call: RenderedCall, title: string,
 }
 
 export interface Renderer {
+  closeText(): LanguageModelV3StreamPart[];
   push(update: AgentUpdate): LanguageModelV3StreamPart[];
   end(): LanguageModelV3StreamPart[];
 }
@@ -253,6 +301,7 @@ export function createRenderer(directory?: string): Renderer {
     return parts;
   };
   return {
+    closeText: close,
     push(update) {
       if (update.kind === "message" || update.kind === "thought") {
         const type = update.kind === "message" ? "text" : "reasoning";
@@ -310,14 +359,24 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       if (!agent) throw new Error(MISSING_AGENT_MESSAGE);
       const settings = options.providerOptions?.[PROVIDER_ID];
       const token = settings?.[INPUT_OPTION];
-      const input = dependencies.takeInput(typeof token === "string" ? token : undefined, sessionID);
+      let input = dependencies.takeInput(typeof token === "string" ? token : undefined, sessionID);
+      let pageFailure = false;
+      if (input?.pages?.length) {
+        const checked = await pageBatches(dependencies.pageAnswers, {
+          mode: "verify", sessionID, answers: input.pages.map((page) => page.answer),
+          ...(options.abortSignal ? { signal: options.abortSignal } : {}),
+        });
+        pageFailure = checked.failed;
+        input = selectPages(input, checked.ids);
+      }
+      if (options.abortSignal?.aborted) throw new DOMException("The turn was aborted", "AbortError");
       if (!input?.parts.length) {
         const turn: TurnResult = { stopReason: "no_user_input", usage: undefined, contextTokens: dependencies.carriedContextTokens?.(sessionID) };
         return { stream: new ReadableStream<LanguageModelV3StreamPart>({
           start(controller) {
             controller.enqueue({ type: "stream-start", warnings: [] });
             controller.enqueue({ type: "text-start", id: "no-input-notice" });
-            controller.enqueue({ type: "text-delta", id: "no-input-notice", delta: NO_INPUT_NOTICE });
+            controller.enqueue({ type: "text-delta", id: "no-input-notice", delta: pageFailure ? PAGE_FAILURE_NOTICE : NO_INPUT_NOTICE });
             controller.enqueue({ type: "text-end", id: "no-input-notice" });
             controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: turn.stopReason }, usage: toUsage(turn) });
             controller.close();
@@ -330,12 +389,20 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const abort = new AbortController();
       const signal = options.abortSignal ? AbortSignal.any([abort.signal, options.abortSignal]) : abort.signal;
       const renderer = createRenderer(dependencies.directory);
+      const selectedInput = input;
       let cancelled = false;
       let ended = false;
       const stream = new ReadableStream<LanguageModelV3StreamPart>({
         start(controller) {
           controller.enqueue({ type: "stream-start", warnings: [] });
           const emit = (parts: LanguageModelV3StreamPart[]): void => { for (const part of parts) controller.enqueue(part); };
+          let pageWarned = false;
+          const warnPage = () => {
+            if (pageWarned) return;
+            pageWarned = true;
+            emit([{ type: "text-start", id: "page-delivery-notice" }, { type: "text-delta", id: "page-delivery-notice", delta: PAGE_FAILURE_NOTICE }, { type: "text-end", id: "page-delivery-notice" }]);
+          };
+          if (pageFailure) warnPage();
           const fail = (error: unknown): void => {
             if (cancelled || ended) return;
             ended = true;
@@ -353,9 +420,32 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
               fail(error);
             }
           };
-          const request = { sessionID, agent, slug: resolved, prompt: input.parts };
+          const capable = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/tool-settlement"))?.value === true;
+          const request: TurnRequest = {
+            sessionID, agent, slug: resolved, prompt: selectedInput.parts,
+            ...(capable ? { native: {
+              tools: (options.tools ?? []).filter(tool => tool.type === "function"),
+              emit(part) {
+                if (cancelled || ended || signal.aborted) throw new Error("Antigravity turn ended");
+                emit([...renderer.closeText(), part]);
+              },
+            } } : {}),
+          };
           void Promise.resolve().then(() => dependencies.run(request, {
-            beforePrompt: () => dependencies.beforeSend(sessionID, input.messageIDs),
+            beforePrompt: () => selectedInput.messageIDs.length ? dependencies.beforeSend(sessionID, selectedInput.messageIDs) : Promise.resolve(),
+            ...(selectedInput.pages?.length ? { claimPages: async (claimSignal: AbortSignal) => {
+              const deliverySignal = AbortSignal.any([signal, claimSignal]);
+              const claimed = await pageBatches(dependencies.pageAnswers, {
+                mode: "claim", sessionID, answers: selectedInput.pages!.map((page) => page.answer), signal: deliverySignal,
+              });
+              if (deliverySignal.aborted) return [];
+              const parts = selectPages(selectedInput, claimed.ids).parts;
+              if (claimed.failed) {
+                if (!parts.length) throw new Error(PAGE_FAILURE_NOTICE);
+                if (!cancelled && !ended && !signal.aborted) warnPage();
+              }
+              return parts;
+            } } : {}),
             onConversation(state) {
               if (!cancelled && !ended && state === "fresh" && hasEarlierTurns(options)) {
                 try {
