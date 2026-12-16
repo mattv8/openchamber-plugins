@@ -104,7 +104,7 @@ function messagesAfterLastAssistant(messages: readonly RequestMessage[]): readon
 }
 
 // The stored list arrives bare or inside the `data` envelope of the HTTP response.
-function storedList(storedRecords: unknown): unknown[] | undefined {
+export function storedList(storedRecords: unknown): unknown[] | undefined {
   if (Array.isArray(storedRecords)) return storedRecords;
   if (isRecord(storedRecords) && Array.isArray(storedRecords.data)) return storedRecords.data;
   return undefined;
