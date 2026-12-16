@@ -316,7 +316,10 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       pendingPrompts.delete(sessionId);
       await call(agent.request("session/close", { sessionId }));
     },
-    prompt: async ({ sessionId, parts, previousPlan, onUpdate, signal }) => {
+    prompt: async ({ sessionId, parts, previousPlan, history, onUpdate, signal }) => {
+      if (history !== undefined && (previousPlan !== undefined || !supportsEmbeddedContext)) {
+        throw new Error("Antigravity cannot send conversation history with this prompt.");
+      }
       let contextTokens: number | undefined;
       let contextWindow: number | undefined;
       const listener = (update: SessionUpdate): void => {
@@ -334,7 +337,9 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       signal.addEventListener("abort", cancel, { once: true });
       try {
         const prompt = parts.map((part) => toContent(part, images));
-        if (supportsEmbeddedContext && previousPlan) {
+        if (history !== undefined) {
+          prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/conversation-history.json", mimeType: "application/json", text: history } });
+        } else if (supportsEmbeddedContext && previousPlan) {
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: previousPlan } });
         }
         const pending = call(agent.request("session/prompt", { sessionId, prompt }), false);

@@ -73,6 +73,53 @@ test("advertises HTTP support without close or resume capabilities", async () =>
   } finally { await agent.close(); }
 });
 
+test("sends conversation history as an embedded resource before user parts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "embedded-context" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    const history = '{"messages":[{"role":"user","text":"earlier"}]}';
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "current" }, { kind: "image", data: "aGk=", mimeType: "image/png" }], ...{ history }, signal: new AbortController().signal, onUpdate: () => {} });
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.find((record: { method: string }) => record.method === "session/prompt").params.prompt).toEqual([
+      { type: "resource", resource: { uri: "openchamber://context/conversation-history.json", mimeType: "application/json", text: history } },
+      { type: "text", text: "current" },
+      { type: "image", data: "aGk=", mimeType: "image/png" },
+    ]);
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "next" }], previousPlan: "plan", signal: new AbortController().signal, onUpdate: () => {} });
+    const updated = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(updated.filter((record: { method: string }) => record.method === "session/prompt")[1].params.prompt).toEqual([
+      { type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: "plan" } },
+      { type: "text", text: "next" },
+    ]);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("rejects history without embedded context before dispatch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "current" }], ...{ history: "{}" }, signal: new AbortController().signal, onUpdate: () => {} })).rejects.toBeDefined();
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.some((record: { method: string }) => record.method === "session/prompt")).toBe(false);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("rejects history and a previous plan before dispatch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: "embedded-context" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "current" }], previousPlan: "plan", ...{ history: "{}" }, signal: new AbortController().signal, onUpdate: () => {} })).rejects.toBeDefined();
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.some((record: { method: string }) => record.method === "session/prompt")).toBe(false);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("returns the last usage size and clamps usage, or leaves it absent", async () => {
   const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
   try {

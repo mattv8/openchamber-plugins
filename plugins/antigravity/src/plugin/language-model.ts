@@ -2,6 +2,7 @@ import type { LanguageModelV3, LanguageModelV3CallOptions, LanguageModelV3Finish
 import { isAbsolute, relative, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { PROVIDER_ID, resolveSlug } from "./catalog.js";
+import { digest } from "./continuity/checkpoint.js";
 import type { ModelGroup } from "./catalog.js";
 import { toolNameForKind } from "./tool-name.js";
 import { TurnDeclined } from "./types.js";
@@ -442,7 +443,13 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const stream = new ReadableStream<LanguageModelV3StreamPart>({
         start(controller) {
           controller.enqueue({ type: "stream-start", warnings: [] });
-          const emit = (parts: LanguageModelV3StreamPart[]): void => { for (const part of parts) controller.enqueue(part); };
+          const visible: string[] = [];
+          const emit = (parts: LanguageModelV3StreamPart[]): void => {
+            for (const part of parts) {
+              if (part.type === "text-delta") visible.push(part.delta);
+              controller.enqueue(part);
+            }
+          };
           let pageWarned = false;
           const warnPage = () => {
             if (pageWarned) return;
@@ -460,7 +467,11 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
             if (cancelled || ended) return;
             try {
               emit(renderer.end());
-              controller.enqueue({ type: "finish", finishReason: toFinishReason(turn.stopReason), usage: toUsage(turn) });
+              const turnMarker = selectedInput.continuity?.marker;
+              controller.enqueue({
+                type: "finish", finishReason: toFinishReason(turn.stopReason), usage: toUsage(turn),
+                ...(turnMarker ? { providerMetadata: { [PROVIDER_ID]: { turnMarker, replyDigest: digest(visible.join("")) } } } : {}),
+              });
               ended = true;
               controller.close();
             } catch (error) {
@@ -470,6 +481,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
           const capable = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/tool-settlement"))?.value === true;
           const request: TurnRequest = {
             sessionID, agent, slug: resolved, prompt: selectedInput.parts,
+            ...(selectedInput.continuity ? { continuity: selectedInput.continuity } : {}),
             ...(selectedInput.previousPlan && agent === "build" ? { previousPlan: selectedInput.previousPlan } : {}),
             ...(capable ? { native: {
               tools: (options.tools ?? []).filter(tool => tool.type === "function"),

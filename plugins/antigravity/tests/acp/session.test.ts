@@ -1978,6 +1978,30 @@ test("beforePrompt rejection stops the turn and preserves its error", async () =
   connections[0]!.prompts[0]!.response.resolve(result); await second;
 });
 
+test("stop during checkpoint reservation rolls back only the unsent reservation", async () => {
+  const { layer, connections } = setup();
+  const controller = new AbortController();
+  const gate = deferred<void>();
+  const started = deferred<void>();
+  let rolledBack = false;
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined,
+    async reserve() {
+      started.resolve();
+      await gate.promise;
+      return async () => { rolledBack = true; };
+    },
+  }) };
+  const turn = layer.run({ ...request("a"), continuity }, observer(), controller.signal).catch((error: unknown) => error);
+  await started.promise;
+  controller.abort();
+  gate.resolve();
+  expect(await turn).toMatchObject({ name: "AbortError" });
+  await tick();
+  expect(rolledBack).toBe(true);
+  expect(connections[0]!.prompts).toHaveLength(0);
+});
+
 test("abort during a successful beforePrompt prevents prompt", async () => {
   const { layer, connections } = setup();
   const controller = new AbortController();

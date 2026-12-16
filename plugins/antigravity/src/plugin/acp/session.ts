@@ -598,8 +598,13 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     try {
       await requireAccount(request.sessionID, generation, conversation.accountGeneration);
       const empty = emptySessions.get(request.sessionID) === conversation.sessionId;
-      const previousPlan = empty && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
-      observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan));
+      const continuity = await request.continuity?.prepare({
+        sessionId: conversation.sessionId, generation: conversation.accountGeneration, fresh: empty, hasPlan: Boolean(request.previousPlan),
+      });
+      const history = continuity?.history;
+      if (history && !conversation.connection.supportsEmbeddedContext) throw new Error("The Antigravity CLI cannot receive conversation history. Update the CLI or start a new session.");
+      const previousPlan = empty && !history && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
+      observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan || history));
       if (request.slug !== conversation.model) {
         await control(conversation.connection, () => conversation.connection.setModel(conversation.sessionId, request.slug));
         conversation.model = request.slug;
@@ -661,12 +666,26 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
           if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
         }
         if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+        if (!result && continuity) {
+          let rollback: (() => Promise<void>) | undefined;
+          try {
+            rollback = await continuity.reserve();
+            const version = await requireAccount(request.sessionID, generation, conversation.accountGeneration);
+            requireAccountVersion(request.sessionID, generation, version, conversation.accountGeneration);
+            if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+          } catch (error) {
+            await rollback?.();
+            if (restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
+            throw error;
+          }
+        }
         turn.state = "prompting";
         setReady(true);
         emptySessions.delete(request.sessionID);
         const prompt = trackWork(conversation.connection.prompt({
           sessionId: conversation.sessionId,
           ...(!result && previousPlan ? { previousPlan } : {}),
+          ...(!result && history ? { history } : {}),
           parts,
           signal: controller.signal,
           onUpdate: (update) => {
