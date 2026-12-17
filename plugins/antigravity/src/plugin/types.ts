@@ -93,7 +93,7 @@ export interface AgentConnection {
   selectMode?(sessionId: string, agent: string, readOnly: boolean): Promise<void>;
   setModel(sessionId: string, modelId: string): Promise<void>;
   closeSession(sessionId: string, reason?: "rebind"): Promise<void>;
-  prompt(input: { sessionId: string; previousPlan?: string; history?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; onSteer?: (send: (text: string) => boolean) => (() => void); signal: AbortSignal }): Promise<TurnResult>;
+  prompt(input: { sessionId: string; previousPlan?: string; history?: string; toolDirectory?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; onSteer?: (send: (text: string) => boolean) => (() => void); signal: AbortSignal }): Promise<TurnResult>;
   close(): Promise<void>;
 }
 export interface PermissionCheck {

@@ -640,6 +640,13 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       const history = continuity?.history;
       if (history && !conversation.connection.supportsEmbeddedContext) throw new Error("The Antigravity CLI cannot receive conversation history. Update the CLI or start a new session.");
       const previousPlan = empty && !history && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
+      // Some clients load MCP descriptions only after choosing a tool. List current names
+      // separately from the user's text, without displacing history or a plan.
+      const directory = continuity && !history && !previousPlan && !continuity.omittedBackground &&
+        conversation.connection.supportsHttp && conversation.connection.supportsEmbeddedContext
+        ? conversation.bridge?.directory() : undefined;
+      const directoryBytes = directory ? Buffer.byteLength(directory) : 0;
+      const toolDirectory = continuity && directoryBytes <= continuity.remaining ? directory : undefined;
       observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan || history));
       if (continuity?.omittedBackground) {
         observer.onUpdate({ kind: "message", text: "_Antigravity could not include the background result. Check the task for its output._\n\n" });
@@ -730,6 +737,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
           sessionId: conversation.sessionId,
           ...(!result && previousPlan ? { previousPlan } : {}),
           ...(!result && history ? { history } : {}),
+          ...(!result && toolDirectory ? { toolDirectory } : {}),
           parts,
           signal: controller.signal,
           ...(!result && continuity && observer.onSteer ? {
@@ -740,7 +748,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
                 accountInvalidationVersion() === steeringAccountVersion && !accountChangePending(conversation.accountGeneration),
               async () => !request.native || !select || (await options.readOnly?.(request.agent, request.sessionID) ?? false) === readOnly,
               continuity.recordSteer,
-              continuity.remaining,
+              continuity.remaining - (toolDirectory ? directoryBytes : 0),
             ),
           } : {}),
           onUpdate: (update) => {

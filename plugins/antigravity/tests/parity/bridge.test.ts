@@ -3,6 +3,56 @@ import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { createBridge } from "../../src/plugin/bridge/index.js";
 import { captureToolGuidance } from "../../src/plugin/bridge/guidance.js";
 
+test("directory contains only current unambiguous visible MCP identifiers", async () => {
+  const bridge = await createBridge();
+  const controller = new AbortController();
+  const dispose = bridge.begin({
+    tools: [
+      { type: "function", name: "docs_search", description: "private prose", inputSchema: { type: "object", description: "private schema" } },
+      { type: "function", name: "run_code", inputSchema: { type: "object" } },
+      { type: "function", name: "shared", inputSchema: { type: "object" } },
+      { type: "function", name: "bad/name", inputSchema: { type: "object" } },
+    ],
+    guidance: { execute: "run_code", catalog: "private catalog", servers: [
+      { name: "private server", instructions: "private instructions", tools: ["docs_search", "missing", "bad/name", "shared"], namespace: "docs" },
+      { name: "other", instructions: "private text", tools: ["shared"], namespace: "duplicate" },
+      { name: "third", instructions: "", tools: [], namespace: "duplicate" },
+      { name: "invalid", instructions: "", tools: [], namespace: "https://example.com" },
+    ] },
+    emit: () => {}, signal: controller.signal, ready: () => false,
+  });
+  try {
+    expect(JSON.parse(bridge.directory()!)).toEqual({ directTools: ["docs_search"], codeMode: { execute: "run_code", namespaces: ["docs"] } });
+    controller.abort();
+    expect(bridge.directory()).toBeUndefined();
+    dispose();
+    expect(bridge.directory()).toBeUndefined();
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
+
+test("directory skips unsupported, ambiguous, empty and oversized snapshots", async () => {
+  const bridge = await createBridge();
+  const base: Parameters<typeof bridge.begin>[0] = {
+    tools: [{ type: "function", name: "a", inputSchema: { type: "object" } }],
+    emit: () => {}, signal: new AbortController().signal, ready: () => true,
+  };
+  const check = (turn: Parameters<typeof bridge.begin>[0]) => {
+    const dispose = bridge.begin(turn);
+    try { expect(bridge.directory()).toBeUndefined(); } finally { dispose(); }
+  };
+  try {
+    check(base);
+    check({ ...base, guidance: { servers: [] } });
+    check({ ...base, tools: [...base.tools, ...base.tools], guidance: { servers: [{ name: "s", instructions: "", tools: ["a"] }] } });
+    check({ ...base, tools: [{ type: "function", name: "bad/execute", inputSchema: { type: "object" } }], guidance: { execute: "bad/execute", servers: [{ name: "s", instructions: "", tools: [], namespace: "s" }] } });
+    const names = Array.from({ length: 100 }, (_, i) => `tool${i}_${"x".repeat(80)}`);
+    check({ ...base, tools: names.map((name) => ({ type: "function", name, inputSchema: { type: "object" } })), guidance: { servers: [{ name: "s", instructions: "", tools: names }] } });
+  } finally { await bridge.close(); }
+});
+
 test("reads only valid symbol-bound host guidance", () => {
   const guidance = { servers: [{ name: "docs", instructions: "Use the index", tools: ["docs_search"] }] };
   const event = Object.defineProperty({}, Symbol.for("@opencode/plugin/tool-guidance"), { value: guidance });
