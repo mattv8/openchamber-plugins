@@ -8,6 +8,7 @@ import { toolNameForKind } from "./tool-name.js";
 import { TurnDeclined } from "./types.js";
 import type { AgentUpdate, PageAnswer, PromptPart, SessionLayer, SubmittedInput, ToolCallReport, TurnObserver, TurnRequest, TurnResult } from "./types.js";
 import type { Result as PageResult } from "./page-answers.js";
+import { createSteering, type SteeringRegister } from "./steering.js";
 
 export const SESSION_HEADER = "x-opencode-session-id";
 export const KIND_HEADER = "x-openchamber-antigravity-kind";
@@ -43,6 +44,11 @@ export interface Dependencies {
   /** Awaited just before this request's messages are handed to the agent. A rejection stops the turn before anything is sent. */
   readonly beforeSend: (sessionID: string, messageIDs: readonly string[]) => ReturnType<TurnObserver["beforePrompt"]>;
   readonly pageAnswers?: (mode: "verify" | "claim", sessionID: string, answers: readonly PageAnswer[], signal?: AbortSignal) => Promise<readonly PageResult[]>;
+  readonly steering?: {
+    readonly owned: () => boolean;
+    readonly pending: (sessionID: string) => Promise<readonly string[]>;
+    readonly handover: (sessionID: string, messageID: string) => Promise<unknown>;
+  };
 }
 
 const PAGE_BATCH_SIZE = 50;
@@ -463,6 +469,14 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
             abort.abort();
             controller.error(error);
           };
+          const register = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/steering"))?.value;
+          const steering = typeof register === "function" && dependencies.steering ? createSteering({
+            sessionID, register: register as SteeringRegister,
+            owned: dependencies.steering.owned,
+            pending: () => dependencies.steering!.pending(sessionID),
+            handover: (messageID) => dependencies.steering!.handover(sessionID, messageID),
+            fail,
+          }) : undefined;
           const finish = (turn: TurnResult): void => {
             if (cancelled || ended) return;
             try {
@@ -493,6 +507,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
           };
           void Promise.resolve().then(() => dependencies.run(request, {
             beforePrompt: () => selectedInput.messageIDs.length ? dependencies.beforeSend(sessionID, selectedInput.messageIDs) : Promise.resolve(),
+            ...(steering ? { onSteer: steering.offer, drainSteers: steering.drain } : {}),
             ...(selectedInput.pages?.length ? { claimPages: async (claimSignal: AbortSignal) => {
               const deliverySignal = AbortSignal.any([signal, claimSignal]);
               const claimed = await pageBatches(dependencies.pageAnswers, {
@@ -529,7 +544,7 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
             if (cancelled || ended) return;
             try {
               emit(renderer.end());
-              if (error instanceof TurnDeclined) {
+              if (error instanceof TurnDeclined && !steering?.committed) {
                 emit([{ type: "text-start", id: "declined-notice" }, { type: "text-delta", id: "declined-notice", delta: DECLINED_NOTICE }, { type: "text-end", id: "declined-notice" }]);
                 finish({ stopReason: "permission_declined", usage: undefined, contextTokens: dependencies.carriedContextTokens?.(sessionID) });
               } else {

@@ -8,8 +8,11 @@ import { accountChangePending, accountInvalidationVersion, conversationRevision 
 
 const DEFAULT_CANCEL_DEADLINE_MS = 10_000;
 const PERMISSION_DRAIN_MS = 3_000;
+const STEERING_DRAIN_MS = 3_000;
 const CLOSE_DEADLINE_MS = 5_000;
 const CLOSE_FAILURE_MESSAGE = "The Antigravity CLI did not exit.";
+const UNCERTAIN_STEERING_KEY = Symbol.for("openchamber.antigravity.uncertain-steering");
+const shared = globalThis as typeof globalThis & { [UNCERTAIN_STEERING_KEY]?: Set<string> };
 
 interface ActiveTurn {
   readonly controller: AbortController;
@@ -60,7 +63,7 @@ function abortError(): Error {
   return error;
 }
 
-export function createSessionLayer(options: SessionLayerOptions, timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number } = {}): SessionLayer {
+export function createSessionLayer(options: SessionLayerOptions, timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number; steeringDrainMs?: number } = {}): SessionLayer {
   let connecting: Promise<AgentConnection> | undefined;
   let connected: AgentConnection | undefined;
   let closed = false;
@@ -73,6 +76,8 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   const modeSessions = new Map<string, string>();
   const emptySessions = new Map<string, string>();
   const queues = new Map<string, Promise<void>>();
+  const uncertainSteering = shared[UNCERTAIN_STEERING_KEY] ??= new Set<string>();
+  const steeringKey = (sessionID: string) => JSON.stringify([options.directory, sessionID]);
   const generations = new Map<string, number>();
   const tombstones = new Map<string, Promise<void>>();
   const retirements = new Map<string, Promise<void>>();
@@ -507,6 +512,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
   }
 
   async function runTurn(request: TurnRequest, observer: TurnObserver, signal: AbortSignal, generation: number, recovered = false): Promise<TurnResult> {
+    if (uncertainSteering.has(steeringKey(request.sessionID))) throw new Error("Antigravity could not confirm steering delivery. Start a new session.");
     await retirements.get(request.sessionID);
     await drains.get(request.sessionID);
     requireValid(request.sessionID, generation);
@@ -595,6 +601,34 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     const withdraw = () => { setReady(false); };
     controller.signal.addEventListener("abort", withdraw, { once: true });
     signal.addEventListener("abort", cancel, { once: true });
+    let steeringDrain: Promise<void> | undefined;
+    const drainSteering = () => steeringDrain ??= (async () => {
+      if (!observer.drainSteers) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const completed = await Promise.race([
+          Promise.resolve().then(() => observer.drainSteers!()).then(() => true),
+          new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timing.steeringDrainMs ?? STEERING_DRAIN_MS); }),
+        ]);
+        if (completed) return;
+        throw new Error("Antigravity could not confirm steering delivery. Start a new session.");
+      } catch (error) {
+        uncertainSteering.add(steeringKey(request.sessionID));
+        if (conversations.get(request.sessionID) === conversation) conversations.delete(request.sessionID);
+        emptySessions.delete(request.sessionID);
+        modeSessions.delete(request.sessionID);
+        void (async () => {
+          const revision = await conversationRevision(options.store, request.sessionID);
+          if (await options.store.get(request.sessionID) !== conversation.sessionId) return;
+          if (options.store.removeIfRevision) await options.store.removeIfRevision(request.sessionID, revision);
+          else if (await conversationRevision(options.store, request.sessionID) === revision) await options.store.remove(request.sessionID);
+        })().catch(() => {});
+        void closeSession(conversation.connection, conversation.sessionId).catch(() => {});
+        throw error;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    })();
     try {
       await requireAccount(request.sessionID, generation, conversation.accountGeneration);
       const empty = emptySessions.get(request.sessionID) === conversation.sessionId;
@@ -682,12 +716,24 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         turn.state = "prompting";
         setReady(true);
         emptySessions.delete(request.sessionID);
+        const steeringAccountVersion = accountInvalidationVersion();
         const prompt = trackWork(conversation.connection.prompt({
           sessionId: conversation.sessionId,
           ...(!result && previousPlan ? { previousPlan } : {}),
           ...(!result && history ? { history } : {}),
           parts,
           signal: controller.signal,
+          ...(!result && continuity && observer.onSteer ? {
+            onSteer: (send: (text: string) => boolean) => observer.onSteer!(
+              send,
+              () => conversation.active === turn && turn.state === "prompting" && !controller.signal.aborted &&
+                valid(request.sessionID, generation) && turn.permissions.size === 0 && turn.feedback.size === 0 &&
+                accountInvalidationVersion() === steeringAccountVersion && !accountChangePending(conversation.accountGeneration),
+              async () => !request.native || !select || (await options.readOnly?.(request.agent, request.sessionID) ?? false) === readOnly,
+              continuity.recordSteer,
+              continuity.remaining,
+            ),
+          } : {}),
           onUpdate: (update) => {
             if (update.kind === "tool-call" || update.kind === "tool-call-update") uncertainConnections.add(conversation.connection);
             if (conversation.active !== turn || controller.signal.aborted) return;
@@ -700,6 +746,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         }));
         const current = await waitForPrompt(prompt, conversation, turn);
         setReady(false);
+        await drainSteering();
         await drainPermissions(turn.tasks);
         if (turn.stopped) throw turn.stopped.error;
         if (controller.signal.aborted) throw abortError();
@@ -721,7 +768,11 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       withdraw();
       endTurn(turn);
       signal.removeEventListener("abort", cancel);
-      if (conversation.active === turn) conversation.active = undefined;
+      try {
+        await drainSteering();
+      } finally {
+        if (conversation.active === turn) conversation.active = undefined;
+      }
     }
   }
 
@@ -742,6 +793,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
     },
     run(request, observer, signal) {
       if (closed) return Promise.reject(abortError());
+      if (uncertainSteering.has(steeringKey(request.sessionID))) return Promise.reject(new Error("Antigravity could not confirm steering delivery. Start a new session."));
       const generation = generations.get(request.sessionID) ?? 0;
       const previous = queues.get(request.sessionID) ?? Promise.resolve();
       const result = trackWork(previous.then(() => runTurn(request, observer, signal, generation)));

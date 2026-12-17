@@ -12,6 +12,7 @@ import type { ModelInfo } from "../src/plugin/host.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../src/plugin/context-window.js";
 import { AGENT_HEADER, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
 import { createPlugin, type PluginRuntime } from "../src/plugin/setup.js";
+import { createSteering, type SteeringHandler } from "../src/plugin/steering.js";
 import { DeliveryNotRecorded, type AgentModel } from "../src/plugin/types.js";
 import { createFakeContext, type FakeContext, type SessionHookInput } from "./support/fake-context.js";
 
@@ -304,6 +305,231 @@ function noticeOnly(parts: readonly LanguageModelV3StreamPart[]): void {
   expect(textOf(parts)).toBe(NO_INPUT_NOTICE);
   expect(partsOfType(parts, "finish")[0]?.finishReason.unified).toBe("stop");
 }
+
+test("a submitted steer reaches the active agent and leaves the outbox", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "steer" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-user");
+  const turn = await offerTurn(fake, [{ id: "msg-user", type: "user", text: "hold for steering" }], [requestMessage("msg-user", "user", "hold for steering")]);
+  type Handler = (input: { sessionID: string; messageID: string; text: string }, commit: () => Promise<boolean>) => Promise<void>;
+  let handler: Handler | undefined;
+  const options: LanguageModelV3CallOptions = { prompt: userPrompt("hold for steering"), headers: turn.headers, providerOptions: turn.providerOptions };
+  Object.defineProperty(options, Symbol.for("@opencode/plugin/steering"), { value: (next: Handler) => { handler = next; return () => { handler = undefined; }; } });
+  const { stream } = await model.doStream(options);
+  const output = readStream(stream);
+  await waitForLog(logPath, "the initial prompt", records => promptRecords(records).length === 1);
+  await waitFor(() => handler !== undefined, "steering registration");
+  await submitPrompt(fake, "queued");
+  await submitPrompt(fake, "steer-1");
+  await handler!({ sessionID: SESSION_ID, messageID: "steer-1", text: "redirect to bravo" }, async () => true);
+  const parts = await output;
+  expect(partsOfType(parts, "finish")[0]?.finishReason.unified).toBe("stop");
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["queued"]);
+  expect(fake.storage.get(`continuity:${SESSION_ID}`)).toMatchObject({ steers: [{ id: "steer-1" }] });
+  const prompts = promptRecords(await readRecords(logPath));
+  expect(prompts).toHaveLength(2);
+  const native = partsOfType(parts, "finish")[0]?.providerMetadata?.antigravity;
+  const records = [
+    { id: "msg-user", type: "user", text: "hold for steering" },
+    { id: "segment-1", type: "assistant", model: { providerID: PROVIDER_ID }, finish: "stop", rawFinish: "steered", content: [{ type: "text", text: "ready for steering" }] },
+    { id: "steer-1", type: "user", text: "redirect to bravo" },
+    { id: "reply-1", type: "assistant", model: { providerID: PROVIDER_ID }, finish: "stop", native, content: [{ type: "text", text: "redirect to bravo" }] },
+    { id: "next", type: "user", text: "next message" },
+  ];
+  await submitPrompt(fake, "next");
+  const next = await offerTurn(fake, records, [
+    requestMessage("msg-user", "user", "hold for steering"),
+    requestMessage("segment-1", "assistant", "ready for steering"),
+    requestMessage("steer-1", "user", "redirect to bravo"),
+    requestMessage("reply-1", "assistant", "redirect to bravo"),
+    requestMessage("next", "user", "next message"),
+  ]);
+  const nextParts = await runTurn(model, next, userPrompt("next message"));
+  expect(partsOfType(nextParts, "finish")[0]?.finishReason.unified).toBe("stop");
+  expect(promptRecords(await readRecords(logPath))).toHaveLength(3);
+});
+
+test("steering requires pending input and a successful host promotion", async () => {
+  let handler: SteeringHandler | undefined;
+  let pending: string[] = [];
+  let owned = true;
+  let allowed = true;
+  const sent: string[] = [];
+  const handed: string[] = [];
+  const saved: string[] = [];
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => owned, pending: async () => pending,
+    handover: async id => { handed.push(id); }, fail: error => { throw error; },
+  });
+  const close = steering.offer(text => { sent.push(text); return true; }, () => true, async () => allowed, async id => { saved.push(id); }, 1000);
+  const input = { sessionID: SESSION_ID, messageID: "one", text: "redirect" };
+  let commits = 0;
+  const commit = async () => { commits++; return true; };
+  await handler!(input, commit);
+  pending = ["queued", "one"];
+  owned = false;
+  await handler!(input, commit);
+  owned = true;
+  allowed = false;
+  await handler!(input, commit);
+  allowed = true;
+  await handler!({ ...input, text: "x".repeat(1000) }, commit);
+  await handler!({ ...input, sessionID: OTHER_SESSION_ID }, commit);
+  await handler!(input, async () => false);
+  expect(commits).toBe(0);
+  expect(sent).toEqual([]);
+  await handler!(input, commit);
+  await steering.drain();
+  expect(commits).toBe(1);
+  expect(sent).toEqual(["redirect"]);
+  expect(handed).toEqual(["one"]);
+  expect(saved).toEqual(["one"]);
+  close();
+});
+
+test("a failed send after promotion leaves the input out of the outbox", async () => {
+  let handler: SteeringHandler | undefined;
+  let failure: Error | undefined;
+  const handed: string[] = [];
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => true, pending: async () => ["one"],
+    handover: async id => { handed.push(id); }, fail: error => { failure = error; },
+  });
+  steering.offer(() => false, () => true, async () => true, async () => {}, 1000);
+  await expect(handler!({ sessionID: SESSION_ID, messageID: "one", text: "redirect" }, async () => true)).rejects.toThrow("could not confirm");
+  await expect(steering.drain()).rejects.toThrow("could not confirm");
+  expect(failure).toBeDefined();
+  expect(steering.committed).toBe(true);
+  expect(handed).toEqual(["one"]);
+});
+
+test("a failed reservation write after dispatch fails steering explicitly", async () => {
+  let handler: SteeringHandler | undefined;
+  const handed: string[] = [];
+  const sent: string[] = [];
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => true, pending: async () => ["one"],
+    handover: async id => { handed.push(id); }, fail: () => {},
+  });
+  steering.offer(text => { sent.push(text); return true; }, () => true, async () => true, async () => { throw new Error("disk"); }, 1000);
+  await expect(handler!({ sessionID: SESSION_ID, messageID: "one", text: "redirect" }, async () => true)).rejects.toThrow("could not confirm");
+  await expect(steering.drain()).rejects.toThrow("could not confirm");
+  expect(sent).toEqual(["redirect"]);
+  expect(handed).toEqual(["one"]);
+});
+
+test("concurrent steering promotions dispatch and record in order", async () => {
+  let handler: SteeringHandler | undefined;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const events: string[] = [];
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => true, pending: async () => ["one", "two"],
+    handover: async id => { events.push(`handover ${id}`); }, fail: () => {},
+  });
+  steering.offer(text => { events.push(`send ${text}`); return true; }, () => true, async () => true, async id => { events.push(`record ${id}`); }, 1000);
+  const first = handler!({ sessionID: SESSION_ID, messageID: "one", text: "first" }, async () => { await gate; return true; });
+  const second = handler!({ sessionID: SESSION_ID, messageID: "two", text: "second" }, async () => true);
+  release();
+  await Promise.all([first, second]);
+  await steering.drain();
+  expect(events).toEqual(["send first", "handover one", "record one", "send second", "handover two", "record two"]);
+});
+
+test("a failed outbox handover after dispatch fails the turn", async () => {
+  let handler: SteeringHandler | undefined;
+  const sent: string[] = [];
+  let failure: Error | undefined;
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => true, pending: async () => ["one"],
+    handover: async () => { throw new Error("disk"); }, fail: error => { failure = error; },
+  });
+  steering.offer(text => { sent.push(text); return true; }, () => true, async () => true, async () => {}, 1000);
+  await expect(handler!({ sessionID: SESSION_ID, messageID: "one", text: "redirect" }, async () => true)).rejects.toThrow("could not confirm");
+  await expect(steering.drain()).rejects.toThrow("could not confirm");
+  expect(sent).toEqual(["redirect"]);
+  expect(failure).toBeDefined();
+});
+
+test("ownership lost while the outbox write is pending does not replay the send", async () => {
+  let handler: SteeringHandler | undefined;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const sent: string[] = [];
+  let owned = true;
+  const steering = createSteering({
+    sessionID: SESSION_ID, register: next => { handler = next; return () => {}; },
+    owned: () => owned, pending: async () => ["one"],
+    handover: async () => { entered(); await gate; }, fail: () => {},
+  });
+  steering.offer(text => { sent.push(text); return true; }, () => true, async () => true, async () => {}, 1000);
+  const offered = handler!({ sessionID: SESSION_ID, messageID: "one", text: "redirect" }, async () => true);
+  await started;
+  owned = false;
+  release();
+  await offered;
+  expect(sent).toEqual(["redirect"]);
+});
+
+test.each([
+  ["interruption notice", false, true],
+  ["promoted user marker", true, false],
+  ["marker and interruption notice", true, true],
+] as const)("recovery removes uncertain steering IDs after restart using %s", async (_case, marked, notice) => {
+  const original = await start({ cache: CACHE });
+  await original.fake.context.storage.set(OUTBOX_KEY, ["uncertain", "fresh"]);
+  const { fake, logPath } = await start({ cache: CACHE, carry: original.fake });
+  const model = await openModel(fake);
+  const records = [
+    { id: "uncertain", type: "user", text: "possibly sent", ...(marked ? { metadata: { opencodeMidTurn: true } } : {}) },
+    ...(notice ? [{ id: "notice", type: "synthetic", text: "interrupted", metadata: { notice: "steering-interrupted", steeringMessageIDs: ["uncertain"] } }] : []),
+    { id: "fresh", type: "user", text: "new message" },
+  ];
+  const turn = await offerTurn(fake, records, [
+    requestMessage("uncertain", "user", "possibly sent"),
+    ...(notice ? [requestMessage("notice", "user", "interrupted")] : []),
+    requestMessage("fresh", "user", "new message"),
+  ]);
+  const parts = await runTurn(model, turn, userPrompt("new message"));
+  expect(partsOfType(parts, "finish")[0]?.finishReason.unified).toBe("stop");
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params);
+  expect(sent).toContain("new message");
+  expect(sent).not.toContain("possibly sent");
+  expect(sent).not.toContain("interrupted");
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual([]);
+});
+
+test("recovery fails closed when the interrupted outbox entry cannot be removed", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  await fake.context.storage.set(OUTBOX_KEY, ["uncertain"]);
+  await offer(fake, [], []);
+  fake.failWrites(OUTBOX_KEY);
+  const records = [
+    { id: "uncertain", type: "user", text: "possibly sent" },
+    { id: "notice", type: "synthetic", text: "interrupted", metadata: { notice: "steering-interrupted", steeringMessageIDs: ["uncertain"] } },
+  ];
+  await expect(offer(fake, records, [requestMessage("uncertain", "user", "possibly sent")])).rejects.toThrow("interrupted steering");
+  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["uncertain"]);
+  expect(await promptCount(logPath)).toBe(0);
+});
+
+test("a malformed interruption notice cannot authorize replay", async () => {
+  const { fake, logPath } = await start({ cache: CACHE });
+  await fake.context.storage.set(OUTBOX_KEY, ["uncertain"]);
+  const records = [
+    { id: "uncertain", type: "user", text: "possibly sent" },
+    { id: "notice", type: "synthetic", text: "interrupted", metadata: { notice: "steering-interrupted", steeringMessageIDs: null } },
+  ];
+  await expect(offer(fake, records, [requestMessage("uncertain", "user", "possibly sent")])).rejects.toThrow("interrupted steering");
+  expect(await promptCount(logPath)).toBe(0);
+});
 
 test.each([
   ["session deny", "session"],

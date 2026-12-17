@@ -3,6 +3,7 @@ import type { RequestPermissionRequest } from "@agentclientprotocol/sdk";
 import type { AgentConnection, AgentSession, AgentUpdate, ConversationState, PermissionOutcome, SessionLayerOptions, TurnRequest, TurnResult } from "../../src/plugin/types.js";
 import { AgentFailure } from "../../src/plugin/types.js";
 import { createSessionLayer } from "../../src/plugin/acp/session.js";
+import { createSteering, type SteeringHandler } from "../../src/plugin/steering.js";
 import { createConversationStore, noteConnection } from "../../src/plugin/conversation-store.js";
 import type { PluginContext } from "../../src/plugin/host.js";
 
@@ -52,7 +53,7 @@ class FakeConnection implements AgentConnection {
   async close() { this.calls.push("exit"); }
 }
 
-function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number } = { cancelDeadlineMs: 20 }) {
+function setup(timing: { cancelDeadlineMs?: number; permissionDrainMs?: number; closeDeadlineMs?: number; steeringDrainMs?: number } = { cancelDeadlineMs: 20 }) {
   const connections: FakeConnection[] = [];
   const stored = new Map<string, string>();
   const checks: Parameters<SessionLayerOptions["askPermission"]>[0][] = [];
@@ -1188,6 +1189,33 @@ test("feedback prompts preserve the turn, deduplicate and aggregate results", as
   expect(seen.updates).toEqual([{ kind: "message", text: "update" }]);
 });
 
+test("permission correction prompts do not register steering after the first prompt unregisters", async () => {
+  const { layer, connections, permit, setAsk } = setup();
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 100, recordSteer: async () => {},
+    reserve: async () => async () => {},
+  }) };
+  let registrations = 0;
+  let unregistrations = 0;
+  const turn = layer.run({ ...request("a"), continuity }, {
+    ...observer(), onSteer: () => { registrations++; return () => { unregistrations++; }; },
+  }, signal());
+  await tick();
+  const prompts = connections[0]!.prompts;
+  const unregister = prompts[0]!.input.onSteer!(() => true);
+  unregister();
+  setAsk(async () => ({ feedback: "correct this" }));
+  await permit(permission("acp-1"));
+  prompts[0]!.response.resolve(result);
+  await tick();
+  expect(prompts[1]!.input.onSteer).toBeUndefined();
+  prompts[1]!.response.resolve(result);
+  await turn;
+  expect(registrations).toBe(1);
+  expect(unregistrations).toBe(1);
+  await layer.close();
+});
+
 test("failed feedback prompt fails without retry", async () => {
   const { layer, connections, permit, setAsk } = setup();
   setAsk(async () => ({ feedback: "feedback" }));
@@ -1986,6 +2014,8 @@ test("stop during checkpoint reservation rolls back only the unsent reservation"
   let rolledBack = false;
   const continuity = { marker: "turn", prepare: async () => ({
     history: undefined,
+    remaining: 0,
+    async recordSteer() {},
     async reserve() {
       started.resolve();
       await gate.promise;
@@ -2000,6 +2030,146 @@ test("stop during checkpoint reservation rolls back only the unsent reservation"
   await tick();
   expect(rolledBack).toBe(true);
   expect(connections[0]!.prompts).toHaveLength(0);
+});
+
+test("the session waits for steering finalization before completing", async () => {
+  const { layer, connections } = setup();
+  const gate = deferred<void>();
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 100, recordSteer: async () => {},
+    reserve: async () => async () => {},
+  }) };
+  let finished = false;
+  let eligible: (() => boolean) | undefined;
+  const turn = layer.run({ ...request("a"), continuity }, {
+    ...observer(),
+    onSteer: (_send, check) => { eligible = check; return () => {}; },
+    drainSteers: () => gate.promise,
+  }, signal()).then(value => { finished = true; return value; });
+  await tick();
+  const prompt = connections[0]!.prompts[0]!;
+  expect(prompt.input.onSteer).toBeDefined();
+  prompt.input.onSteer!(() => true);
+  expect(eligible!()).toBe(true);
+  prompt.response.resolve(result);
+  await tick();
+  expect(finished).toBe(false);
+  gate.resolve();
+  expect(await turn).toEqual(result);
+  await layer.close();
+});
+
+test("a failed prompt still waits for steering finalization", async () => {
+  const { layer, connections } = setup();
+  const gate = deferred<void>();
+  const failure = new Error("transport failed");
+  let finished = false;
+  const turn = layer.run(request("a"), {
+    ...observer(), drainSteers: () => gate.promise,
+  }, signal()).catch(error => { finished = true; return error; });
+  await tick();
+  connections[0]!.prompts[0]!.response.reject(failure);
+  await tick();
+  expect(finished).toBe(false);
+  gate.resolve();
+  expect(await turn).toBe(failure);
+  await layer.close();
+});
+
+test("a stuck steering finalizer cannot block cancellation or reuse the conversation", async () => {
+  const { layer, connections, stored } = setup({ cancelDeadlineMs: 20, steeringDrainMs: 20 });
+  const gate = deferred<void>();
+  const controller = new AbortController();
+  const sessionID = "steering-timeout-unique";
+  const first = layer.run(request(sessionID), { ...observer(), drainSteers: () => gate.promise }, controller.signal)
+    .catch((error: unknown) => error);
+  await tick();
+  controller.abort();
+  stored.set(sessionID, "newer-binding");
+  connections[0]!.prompts[0]!.response.resolve(result);
+  const timeout = () => new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 500));
+  expect(await Promise.race([first, timeout()])).toBeInstanceOf(Error);
+  expect(stored.get(sessionID)).toBe("newer-binding");
+  const second = layer.run(request(sessionID), observer(), signal()).catch((error: unknown) => error);
+  expect(await Promise.race([second, timeout()])).toBeInstanceOf(Error);
+  expect(connections[0]!.prompts).toHaveLength(1);
+  gate.resolve();
+  await tick();
+  expect(stored.get(sessionID)).toBe("newer-binding");
+  let prepared = false;
+  const continuity = { marker: "old", prepare: async () => {
+    prepared = true;
+    throw new Error("The old checkpoint was reused");
+  } };
+  const third = layer.run({ ...request(sessionID), continuity }, observer(), signal()).catch((error: unknown) => error);
+  expect(await Promise.race([third, timeout()])).toBeInstanceOf(Error);
+  expect(prepared).toBe(false);
+  expect(connections[0]!.prompts).toHaveLength(1);
+  const other = layer.run(request("b"), observer(), signal());
+  await tick();
+  connections[0]!.prompts[1]!.response.resolve(result);
+  expect(await other).toEqual(result);
+  await layer.close();
+  const replacement = setup({ cancelDeadlineMs: 20, steeringDrainMs: 20 });
+  const afterReload = replacement.layer.run(request(sessionID), observer(), signal()).catch((error: unknown) => error);
+  expect(await Promise.race([afterReload, timeout()])).toBeInstanceOf(Error);
+  expect(replacement.connections).toHaveLength(0);
+  await replacement.layer.close();
+});
+
+test("a failed steering finalizer invalidates the conversation", async () => {
+  const { layer, connections } = setup();
+  const sessionID = "steering-drain-rejection-unique";
+  const failure = new Error("steering write failed");
+  const turn = layer.run(request(sessionID), {
+    ...observer(), drainSteers: async () => { throw failure; },
+  }, signal()).catch((error: unknown) => error);
+  await tick();
+  connections[0]!.prompts[0]!.response.resolve(result);
+  expect(await turn).toBe(failure);
+  const next = await layer.run(request(sessionID), observer(), signal()).catch((error: unknown) => error);
+  expect(next).toBeInstanceOf(Error);
+  expect(connections[0]!.prompts).toHaveLength(1);
+  await layer.close();
+});
+
+test.each(["outbox", "checkpoint"] as const)("stop bounds a stuck steering %s write", async (stuck) => {
+  const { layer, connections } = setup({ cancelDeadlineMs: 20, steeringDrainMs: 20 });
+  const sessionID = `stuck-steering-${stuck}`;
+  const gate = deferred<void>();
+  const started = deferred<void>();
+  const wait = async () => { started.resolve(); await gate.promise; };
+  let handler: SteeringHandler | undefined;
+  const steering = createSteering({
+    sessionID, register: next => { handler = next; return () => { handler = undefined; }; },
+    owned: () => true, pending: async () => ["steer"],
+    handover: async () => { if (stuck === "outbox") await wait(); }, fail: () => {},
+  });
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 1000,
+    recordSteer: async () => { if (stuck === "checkpoint") await wait(); },
+    reserve: async () => async () => {},
+  }) };
+  const controller = new AbortController();
+  const turn = layer.run({ ...request(sessionID), continuity }, {
+    ...observer(), onSteer: steering.offer, drainSteers: steering.drain,
+  }, controller.signal).catch((error: unknown) => error);
+  await tick();
+  const prompt = connections[0]!.prompts[0]!;
+  const unregister = prompt.input.onSteer!(() => true);
+  const offered = handler!({ sessionID, messageID: "steer", text: "redirect" }, async () => true);
+  await started.promise;
+  controller.abort();
+  unregister();
+  prompt.response.resolve(result);
+  const timeout = new Promise<"timeout">(resolve => setTimeout(() => resolve("timeout"), 500));
+  expect(await Promise.race([turn, timeout])).toBeInstanceOf(Error);
+  const next = await layer.run(request(sessionID), observer(), signal()).catch((error: unknown) => error);
+  expect(next).toBeInstanceOf(Error);
+  expect(connections[0]!.prompts).toHaveLength(1);
+  gate.resolve();
+  await offered;
+  await layer.close();
 });
 
 test("abort during a successful beforePrompt prevents prompt", async () => {

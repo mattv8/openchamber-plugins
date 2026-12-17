@@ -144,6 +144,214 @@ const startupBudget = 2_000;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const cancelledPermission = async () => ({ outcome: { outcome: "cancelled" as const } });
 
+test("steers an outstanding prompt on the same session without losing updates", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    const updates: AgentUpdate[] = [];
+    let send: ((text: string) => boolean) | undefined;
+    let accepted: boolean | undefined;
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "hold for steering" }], signal: new AbortController().signal,
+      onSteer: (steer: (text: string) => boolean) => { send = steer; return () => {}; },
+      onUpdate: (update) => {
+        updates.push(update);
+        if (update.kind === "message" && update.text === "ready for steering") accepted = send?.("redirect to bravo");
+      },
+    });
+    expect(result.stopReason).toBe("end_turn");
+    expect(accepted).toBe(true);
+    expect(updates).toContainEqual({ kind: "message", text: "redirect to bravo" });
+    expect(send?.("too late")).toBe(false);
+  } finally { await agent.close(); }
+});
+
+test("waits for every concurrent steer after the original reply", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_MODE: "steer", FAKE_AGY_LOG: log }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    const updates: AgentUpdate[] = [];
+    let send!: (text: string) => boolean;
+    let accepted: boolean[] = [];
+    let unregisters = 0;
+    let unregisteredBeforeLastUpdate = false;
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => { unregisters++; }; },
+      onUpdate: (update) => {
+        updates.push(update);
+        if (update.kind === "message" && update.text === "[steer:first]") unregisteredBeforeLastUpdate = unregisters === 1;
+        if (update.kind === "message" && update.text === "ready for many") {
+          accepted = ["[steer:first]", "[steer:second]", "[steer:third]"].map(send);
+        }
+      },
+    });
+    expect(accepted).toEqual([true, true, true]);
+    expect(unregisteredBeforeLastUpdate).toBe(true);
+    expect(unregisters).toBe(1);
+    expect(updates.filter((update) => update.kind === "message").map((update) => update.text)).toEqual(["ready for many", "[steer:second]", "[steer:third]", "[steer:first]"]);
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    const prompts = records.filter((entry: { method: string }) => entry.method === "session/prompt");
+    expect(prompts.map((entry: { params: { sessionId: string } }) => entry.params.sessionId)).toEqual([session.sessionId, session.sessionId, session.sessionId, session.sessionId]);
+    expect(prompts.slice(1).map((entry: { params: { prompt: { text: string }[] } }) => entry.params.prompt[0]?.text)).toEqual(["[steer:first]", "[steer:second]", "[steer:third]"]);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("does not offer steering without capability", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: process.env, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let offered = false;
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "hello" }], signal: new AbortController().signal, onUpdate: () => {}, onSteer: () => { offered = true; return () => {}; } });
+    expect(offered).toBe(false);
+  } finally { await agent.close(); }
+});
+
+test.each([["steer-version", true], ["steer-disabled", false], ["steer-version-prefix", true], ["steer-version-build", true], ["steer-version-prerelease", false]])("steering capability for %s", async (mode, expected) => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: mode }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let offered = false;
+    await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "hello" }], signal: new AbortController().signal, onUpdate: () => {}, onSteer: () => { offered = true; return () => {}; } });
+    expect(offered).toBe(expected);
+  } finally { await agent.close(); }
+});
+
+test("cancels a steering turn once and closes admission", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_MODE: "steer", FAKE_AGY_LOG: log }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    const controller = new AbortController();
+    let send!: (text: string) => boolean;
+    let afterAbort: boolean | undefined;
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: controller.signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => {
+        if (update.kind === "message" && update.text === "ready for many") {
+          send("[steer:first]");
+          controller.abort();
+          afterAbort = send("[steer:second]");
+        }
+      },
+    });
+    expect(result.stopReason).toBe("cancelled");
+    expect(afterAbort).toBe(false);
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.filter((entry: { method: string }) => entry.method === "session/cancel")).toHaveLength(1);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("fails a turn if an accepted steer fails", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let send!: (text: string) => boolean;
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") send("[steer:fail]"); },
+    })).rejects.toBeDefined();
+    expect(send("late")).toBe(false);
+  } finally { await agent.close(); }
+});
+
+test.each(["refusal", "cancelled", "max_tokens"])("fails and cancels the original when a steer returns %s", async (reason) => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_MODE: "steer", FAKE_AGY_LOG: log }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(dir);
+    let send!: (text: string) => boolean;
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") send(`[steer:${reason}]`); },
+    })).rejects.toBeDefined();
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.filter((entry: { method: string }) => entry.method === "session/cancel")).toHaveLength(1);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("uses the largest reported concurrent usage without summing overlapping counts", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let send!: (text: string) => boolean;
+    const result = await agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-usage]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") send("[steer:usage]"); },
+    });
+    expect(result.usage).toEqual({ output: 8, thought: 2 });
+  } finally { await agent.close(); }
+});
+
+test("fails when a steer is refused after the original has finished", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let send!: (text: string) => boolean;
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") send("[steer:late-refusal]"); },
+    })).rejects.toBeDefined();
+  } finally { await agent.close(); }
+});
+
+test("terminates an agent that ignores cancellation after a steer fails", async () => {
+  let controlTimeoutMs = startupBudget;
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission, get controlTimeoutMs() { return controlTimeoutMs; } });
+  try {
+    const session = await agent.newSession(tmpdir());
+    controlTimeoutMs = shortTimeout;
+    let send!: (text: string) => boolean;
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-ignore]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") send("[steer:fail]"); },
+    })).rejects.toBeDefined();
+    await agent.closed;
+  } finally { await agent.close(); }
+});
+
+test.each([
+  ["original failure", "[steer-reject]", "[steer:reject-original]"],
+  ["late steer refusal", "[steer-many]", "[steer:late-refusal]"],
+])("cancels and drains all accepted requests after %s", async (_label, initial, failure) => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  let controlTimeoutMs = startupBudget;
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_MODE: "steer", FAKE_AGY_LOG: log }, clientVersion: "test", permission: cancelledPermission, get controlTimeoutMs() { return controlTimeoutMs; } });
+  try {
+    const session = await agent.newSession(dir);
+    controlTimeoutMs = shortTimeout;
+    let send!: (text: string) => boolean;
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: initial }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => { if (update.kind === "message" && update.text === "ready for many") { send("[steer:hang]"); send(failure); } },
+    })).rejects.toBeDefined();
+    expect(await Promise.race([agent.closed.then(() => "closed"), wait(300).then(() => "open")])).toBe("closed");
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    expect(records.filter((entry: { method: string }) => entry.method === "session/cancel")).toHaveLength(1);
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("keeps updates until cancelled steers settle after a late refusal", async () => {
+  const agent = await startAgent({ binary, cwd: tmpdir(), env: { ...process.env, FAKE_AGY_MODE: "steer" }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const session = await agent.newSession(tmpdir());
+    let send!: (text: string) => boolean;
+    const updates: AgentUpdate[] = [];
+    await expect(agent.prompt({ sessionId: session.sessionId, parts: [{ kind: "text", text: "[steer-many]" }], signal: new AbortController().signal,
+      onSteer: (steer) => { send = steer; return () => {}; },
+      onUpdate: (update) => {
+        updates.push(update);
+        if (update.kind === "message" && update.text === "ready for many") { send("[steer:drain]"); send("[steer:late-refusal]"); }
+      },
+    })).rejects.toBeDefined();
+    expect(updates).toContainEqual({ kind: "message", text: "steer drained" });
+    await agent.setModel(session.sessionId, "gemini-4-neon-high");
+  } finally { await agent.close(); }
+});
+
 test.skipIf(process.platform === "win32")("times out initialization and terminates the child", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
   const log = join(dir, "log");
