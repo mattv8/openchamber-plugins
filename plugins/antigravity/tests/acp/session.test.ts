@@ -812,6 +812,31 @@ function relayPermission(sessionId: string, server: string): RequestPermissionRe
   };
 }
 
+test.each([1000, 1])("a live MCP directory respects the remaining context budget of %i", async (remaining) => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining, recordSteer: async () => {}, reserve: async () => async () => {},
+  }) };
+  const turn = layer.run({ ...request("a"), continuity, native: {
+    tools: [{ type: "function", name: "docs_lookup", inputSchema: { type: "object" } }],
+    guidance: { servers: [{ name: "docs", instructions: "server prose", tools: ["docs_lookup"] }] },
+    emit() {},
+  } }, observer(), signal());
+  try {
+    await tick();
+    const prompt = connection.prompts[0]!;
+    expect(prompt.input.toolDirectory).toBe(remaining === 1 ? undefined : '{"directTools":["docs_lookup"]}');
+    prompt.response.resolve(result);
+    await turn;
+  } finally {
+    void turn.catch(() => {});
+    await layer.close();
+  }
+});
+
 test("an advertised relay selects allow once without planning or executing a tool", async () => {
   const { layer, connections, permit, checks } = setup();
   await layer.listModels();
@@ -904,19 +929,25 @@ test("a subsequent turn without rebind refuses the previous relay", async () => 
   const { layer, connections, permit, checks } = setup();
   await layer.listModels();
   const connection = connections[0]!;
-  Object.assign(connection, { supportsHttp: true });
-  const input: TurnRequest = { ...request("a"), native: {
-    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+  }) };
+  const input: TurnRequest = { ...request("a"), continuity, native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    guidance: { servers: [{ name: "docs", instructions: "private", tools: ["example"] }] }, emit() {},
   } };
   const first = layer.run(input, observer(), signal());
   let next: Promise<TurnResult> | undefined;
   try {
     await tick();
+    expect(connection.prompts[0]!.input.toolDirectory).toBe('{"directTools":["example"]}');
     const relay = relayPermission("acp-2", connection.server!.name);
     connection.prompts[0]!.response.resolve(result);
     await first;
     next = layer.run(input, observer(), signal());
     await tick();
+    expect(connection.prompts[1]!.input.toolDirectory).toBeUndefined();
     expect(await permit(relay)).toEqual({ outcome: { outcome: "cancelled" } });
     expect(checks).toEqual([]);
     connection.prompts[1]!.response.resolve(result);
@@ -932,18 +963,24 @@ test("a correction prompt cannot reuse the previous relay binding", async () => 
   const { layer, connections, permit, checks, setAsk } = setup();
   await layer.listModels();
   const connection = connections[0]!;
-  Object.assign(connection, { supportsHttp: true });
-  const turn = layer.run({ ...request("a"), native: {
-    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }], emit() {},
+  Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+  }) };
+  const turn = layer.run({ ...request("a"), continuity, native: {
+    tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
+    guidance: { servers: [{ name: "docs", instructions: "private", tools: ["example"] }] }, emit() {},
   } }, observer(), signal());
   try {
     await tick();
+    expect(connection.prompts[0]!.input.toolDirectory).toBe('{"directTools":["example"]}');
     const relay = relayPermission("acp-2", connection.server!.name);
     setAsk(async () => ({ feedback: "correct this" }));
     expect(await permit(permission("acp-2"))).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
     connection.prompts[0]!.response.resolve(result);
     await tick();
     expect(connection.prompts[1]!.input.parts).toEqual([{ kind: "text", text: "correct this" }]);
+    expect(connection.prompts[1]!.input.toolDirectory).toBeUndefined();
     expect(await permit(relay)).toEqual({ outcome: { outcome: "cancelled" } });
     expect(checks).toHaveLength(1);
     connection.prompts[1]!.response.resolve(result);
@@ -1123,6 +1160,40 @@ test("a native turn renews its endpoint and never sends the next prompt if rebin
     await expect(layer.run(input, observer(), signal())).rejects.toThrow("resume");
     expect(connection.prompts).toHaveLength(2);
   } finally {
+    await layer.close();
+  }
+});
+
+test("a rebound relay advertises only the new turn's MCP identifiers", async () => {
+  const { layer, connections } = setup();
+  await layer.listModels();
+  const connection = connections[0]!;
+  Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true, canRebind: true });
+  const continuity = { marker: "turn", prepare: async () => ({
+    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+  }) };
+  const input = (name: string): TurnRequest => ({ ...request("a"), continuity, native: {
+    tools: [{ type: "function", name, inputSchema: { type: "object" } }],
+    guidance: { servers: [{ name: "docs", instructions: "private", tools: [name] }] }, emit() {},
+  } });
+  const first = layer.run(input("old_lookup"), observer(), signal());
+  let second: Promise<TurnResult> | undefined;
+  try {
+    await tick();
+    expect(connection.prompts[0]!.input.toolDirectory).toBe('{"directTools":["old_lookup"]}');
+    const oldServer = connection.server!.name;
+    connection.prompts[0]!.response.resolve(result);
+    await first;
+    second = layer.run(input("new_lookup"), observer(), signal());
+    await tick();
+    expect(connection.server!.name).not.toBe(oldServer);
+    expect(connection.calls).toContain("resume acp-2");
+    expect(connection.prompts[1]!.input.toolDirectory).toBe('{"directTools":["new_lookup"]}');
+    connection.prompts[1]!.response.resolve(result);
+    await second;
+  } finally {
+    void first.catch(() => {});
+    void second?.catch(() => {});
     await layer.close();
   }
 });

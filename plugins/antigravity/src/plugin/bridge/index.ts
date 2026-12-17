@@ -26,6 +26,7 @@ export type Bridge = {
   offers: (serverName: string, toolName: string) => boolean;
   server: McpServerHttp & { type: "http" };
   begin: (turn: Turn) => () => void;
+  directory: () => string | undefined;
   close: () => Promise<void>;
 };
 
@@ -52,25 +53,33 @@ function waitingForPage(name: string, args: Record<string, unknown>): boolean {
   return value === true || value === "true";
 }
 
-function visibleGuidance(turn: Turn | undefined): { instructions?: string; descriptions: Map<string, string> } {
-  const descriptions = new Map<string, string>();
-  if (!turn || turn.signal.aborted) return { descriptions };
+function visibleServers(turn: Turn) {
   const counts = new Map<string, number>();
   for (const tool of turn.tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
   const executeName = turn.guidance ? turn.guidance.execute : "execute";
-  const execute = executeName !== undefined && counts.get(executeName) === 1;
+  const execute = executeName !== undefined && counts.get(executeName) === 1 ? executeName : undefined;
   const claims = new Map<string, number>();
   const namespaces = new Map<string, number>();
   for (const server of turn.guidance?.servers ?? []) {
     for (const name of new Set(server.tools)) claims.set(name, (claims.get(name) ?? 0) + 1);
     if (server.namespace) namespaces.set(server.namespace, (namespaces.get(server.namespace) ?? 0) + 1);
   }
+  const servers = (turn.guidance?.servers ?? []).map((server) => ({
+    server,
+    direct: [...new Set(server.tools)].filter((name) => counts.get(name) === 1 && claims.get(name) === 1),
+    namespace: execute && server.namespace && namespaces.get(server.namespace) === 1 ? server.namespace : undefined,
+  }));
+  return { execute, servers, ambiguous: counts.size !== turn.tools.length };
+}
+
+function visibleGuidance(turn: Turn | undefined): { instructions?: string; descriptions: Map<string, string> } {
+  const descriptions = new Map<string, string>();
+  if (!turn || turn.signal.aborted) return { descriptions };
+  const { execute, servers } = visibleServers(turn);
   const sections: string[] = [];
   const notes: { direct: string[]; namespace: string | undefined; note: string; detail: string }[] = [];
   let instructionBytes = 0;
-  for (const server of turn.guidance?.servers ?? []) {
-    const direct = [...new Set(server.tools)].filter((name) => counts.get(name) === 1 && claims.get(name) === 1);
-    const namespace = execute && server.namespace && namespaces.get(server.namespace) === 1 ? server.namespace : undefined;
+  for (const { server, direct, namespace } of servers) {
     if (!direct.length && !namespace) continue;
     const targets = [direct.length ? `Direct tools: ${direct.join(", ")}` : "", namespace ? `Code Mode namespace: ${namespace}` : ""].filter(Boolean).join(". ");
     const section = `MCP server ${server.name}. ${targets}\n${server.instructions}`;
@@ -92,15 +101,28 @@ function visibleGuidance(turn: Turn | undefined): { instructions?: string; descr
     descriptions.set(name, previous ? `${previous}\n\n${text}` : text);
     descriptionBytes += bytes;
   };
-  if (execute && executeName) {
-    addDescription(executeName, 'Discover MCP tools here with `return search("keyword")` or `return search({ namespace: "server" })`. Use the exact returned path and signature before calling a tool.');
-    if (turn.guidance?.catalog) addDescription(executeName, turn.guidance.catalog);
+  if (execute) {
+    addDescription(execute, 'Discover MCP tools here with `return search("keyword")` or `return search({ namespace: "server" })`. Use the exact returned path and signature before calling a tool.');
+    if (turn.guidance?.catalog) addDescription(execute, turn.guidance.catalog);
   }
   for (const { direct, namespace, note, detail } of notes) {
-    if (execute && executeName && namespace) addDescription(executeName, note.length <= 4000 ? note : `MCP namespace: ${namespace}`);
+    if (execute && namespace) addDescription(execute, note.length <= 4000 ? note : `MCP namespace: ${namespace}`);
     for (const name of direct) addDescription(name, detail);
   }
   return { ...(sections.length ? { instructions: sections.join("\n\n") } : {}), descriptions };
+}
+
+function toolDirectory(turn: Turn | undefined): string | undefined {
+  if (!turn || turn.signal.aborted || !turn.guidance) return undefined;
+  const { execute, servers, ambiguous } = visibleServers(turn);
+  if (ambiguous) return undefined;
+  const valid = (name: string) => /^[a-zA-Z0-9_.-]{1,128}$/.test(name);
+  const directTools = servers.flatMap(({ direct }) => direct.filter(valid));
+  const namespaces = servers.flatMap(({ namespace }) => namespace && valid(namespace) ? [namespace] : []);
+  const codeMode = execute && valid(execute) && namespaces.length ? { execute, namespaces } : undefined;
+  if (!directTools.length && !codeMode) return undefined;
+  const result = JSON.stringify({ directTools, ...(codeMode ? { codeMode } : {}) });
+  return Buffer.byteLength(result) <= 4096 ? result : undefined;
 }
 
 export async function createBridge(): Promise<Bridge> {
@@ -228,6 +250,9 @@ export async function createBridge(): Promise<Bridge> {
     offers(serverName, toolName) {
       if (!active || serverName !== name || !current || current.signal.aborted || !current.ready()) return false;
       return current.tools.filter((tool) => tool.name === toolName).length === 1;
+    },
+    directory() {
+      return toolDirectory(current);
     },
     begin(turn) {
       if (!active || current) throw new Error("Bridge already has an active turn");

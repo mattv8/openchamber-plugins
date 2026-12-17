@@ -73,6 +73,40 @@ test("advertises HTTP support without close or resume capabilities", async () =>
   } finally { await agent.close(); }
 });
 
+test.each([
+  ["embedded-http", true],
+  ["embedded-context", false],
+  ["http-only", false],
+  ["default", false],
+])("sends the tool directory only with both capabilities: %s", async (mode, supported) => {
+  const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
+  const log = join(dir, "log");
+  const agent = await startAgent({ binary, cwd: dir, env: { ...process.env, FAKE_AGY_LOG: log, FAKE_AGY_MODE: mode }, clientVersion: "test", permission: cancelledPermission });
+  try {
+    const server = { type: "http" as const, name: "fixture", url: "http://127.0.0.1:1/mcp", headers: [] };
+    const session = await agent.newSession(dir, server);
+    const toolDirectory = '{"tools":["example_search"]}';
+    const parts = [{ kind: "text" as const, text: "  current\nunchanged  " }];
+    await agent.prompt({ sessionId: session.sessionId, parts, ...{ toolDirectory }, signal: new AbortController().signal, onUpdate: () => {} });
+    if (supported) {
+      await agent.prompt({ sessionId: session.sessionId, parts, ...{ toolDirectory, history: "{}" }, signal: new AbortController().signal, onUpdate: () => {} });
+      await agent.prompt({ sessionId: session.sessionId, parts, ...{ toolDirectory, previousPlan: "plan" }, signal: new AbortController().signal, onUpdate: () => {} });
+    }
+    const records = (await readFile(log, "utf8")).trim().split("\n").map((line: string) => JSON.parse(line));
+    if (supported) expect(records.find((record: { method: string }) => record.method === "session/new").params.mcpServers).toEqual([server]);
+    const prompts = records.filter((record: { method: string }) => record.method === "session/prompt").map((record: { params: { prompt: unknown[] } }) => record.params.prompt);
+    expect(prompts).toHaveLength(supported ? 3 : 1);
+    expect(prompts[0]).toEqual([
+      ...(supported ? [{ type: "resource", resource: { uri: "openchamber://context/available-mcp-tools.json", mimeType: "application/json", text: toolDirectory } }] : []),
+      { type: "text", text: "  current\nunchanged  " },
+    ]);
+    if (supported) {
+      expect(prompts[1]).toEqual([{ type: "resource", resource: { uri: "openchamber://context/conversation-history.json", mimeType: "application/json", text: "{}" } }, { type: "text", text: "  current\nunchanged  " }]);
+      expect(prompts[2]).toEqual([{ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: "plan" } }, { type: "text", text: "  current\nunchanged  " }]);
+    }
+  } finally { await agent.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
 test("sends conversation history as an embedded resource before user parts", async () => {
   const dir = await mkdtemp(join(tmpdir(), "fake-agy-"));
   const log = join(dir, "log");

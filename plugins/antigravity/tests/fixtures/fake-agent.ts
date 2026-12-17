@@ -249,7 +249,7 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (version) {
         return { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version }, agentCapabilities: { ...(process.env.FAKE_AGY_MODE === "steer-disabled" ? { _meta: { antigravity: { midTurnSteer: false } } } : {}) } };
       }
-      return { protocolVersion: 1, agentCapabilities: { ...(process.env.FAKE_AGY_MODE === "steer" ? { _meta: { antigravity: { midTurnSteer: true } } } : {}), promptCapabilities: { image: true, ...(process.env.FAKE_AGY_MODE === "embedded-context" ? { embeddedContext: true } : {}) }, sessionCapabilities: { resume: {}, close: {} } } };
+      return { protocolVersion: 1, agentCapabilities: { ...(process.env.FAKE_AGY_MODE === "steer" ? { _meta: { antigravity: { midTurnSteer: true } } } : {}), ...(process.env.FAKE_AGY_MODE === "embedded-http" ? { mcpCapabilities: { http: true } } : {}), promptCapabilities: { image: true, ...(["embedded-context", "embedded-http"].includes(process.env.FAKE_AGY_MODE ?? "") ? { embeddedContext: true } : {}) }, sessionCapabilities: { resume: {}, close: {} } } };
     },
     authenticate: (params) => { log("authenticate", params); return {}; },
     newSession: async (params) => {

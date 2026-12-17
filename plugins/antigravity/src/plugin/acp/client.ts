@@ -329,7 +329,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       pendingPrompts.delete(sessionId);
       await call(agent.request("session/close", { sessionId }));
     },
-    prompt: async ({ sessionId, parts, previousPlan, history, onUpdate, onSteer, signal }) => {
+    prompt: async ({ sessionId, parts, previousPlan, history, toolDirectory, onUpdate, onSteer, signal }) => {
       if (history !== undefined && (previousPlan !== undefined || !supportsEmbeddedContext)) {
         throw new Error("Antigravity cannot send conversation history with this prompt.");
       }
@@ -370,6 +370,8 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/conversation-history.json", mimeType: "application/json", text: history } });
         } else if (supportsEmbeddedContext && previousPlan) {
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: previousPlan } });
+        } else if (supportsHttp && supportsEmbeddedContext && toolDirectory !== undefined && previousPlan === undefined) {
+          prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/available-mcp-tools.json", mimeType: "application/json", text: toolDirectory } });
         }
         pending = call(agent.request("session/prompt", { sessionId, prompt }), false).finally(() => { originalSettled = true; stopAdmission(); });
         void pending.catch(() => {});
