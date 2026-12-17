@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolveBinary } from "./acp/binary.js";
 import { startAgent } from "./acp/client.js";
 import { createSessionLayer } from "./acp/session.js";
@@ -43,6 +44,7 @@ export interface PluginRuntime {
 }
 
 interface ProviderState {
+  readonly activationID: string;
   models: readonly AgentModel[];
   groups: readonly ModelGroup[];
   windows: Map<string, number>;
@@ -99,7 +101,12 @@ function offerProvider(editor: ProviderEditor, state: ProviderState, hasBinary: 
     return toModelInfo(group, window);
   });
   editor.add({
-    info: { id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE },
+    // OpenCode caches SDKs and language models by provider settings across plugin reloads.
+    // A model must use the same input registry as this activation's context hook.
+    info: {
+      id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE,
+      settings: { openchamberAntigravityActivation: state.activationID },
+    },
     models,
   });
 }
@@ -352,7 +359,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
 
   const models = parseCachedModels(await ctx.storage.get(MODELS_KEY));
   const windows = parseStoredWindows(await ctx.storage.get(WINDOWS_KEY).catch(() => undefined));
-  const state: ProviderState = { models, groups: groupModels(models), windows, offeredWindows: new Map(), owned: false };
+  const state: ProviderState = { activationID: randomUUID(), models, groups: groupModels(models), windows, offeredWindows: new Map(), owned: false };
   const connection = createProviderConnection({ integration: ctx.integration, storage: ctx.storage, warn: runtime.warn, isOwned: () => state.owned });
   const binary = (): string | undefined => resolveBinary(runtime);
   const rules = async (agentID: string, sessionID: string) => [
