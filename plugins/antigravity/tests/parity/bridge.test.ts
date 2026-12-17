@@ -1,6 +1,158 @@
 import { expect, test } from "bun:test";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { createBridge } from "../../src/plugin/bridge/index.js";
+import { captureToolGuidance } from "../../src/plugin/bridge/guidance.js";
+
+test("reads only valid symbol-bound host guidance", () => {
+  const guidance = { servers: [{ name: "docs", instructions: "Use the index", tools: ["docs_search"] }] };
+  const event = Object.defineProperty({}, Symbol.for("@opencode/plugin/tool-guidance"), { value: guidance });
+  const read = captureToolGuidance(event);
+  guidance.servers[0]!.tools = ["renamed"];
+  expect(read?.()).toEqual(guidance);
+  expect(captureToolGuidance({ guidance })).toBeUndefined();
+  expect(captureToolGuidance(Object.create(event))).toBeUndefined();
+  expect(captureToolGuidance(null)).toBeUndefined();
+  const invalid = Object.defineProperty({}, Symbol.for("@opencode/plugin/tool-guidance"), { value: { servers: [{ name: "docs", instructions: "", tools: [1] }] } });
+  expect(captureToolGuidance(invalid)?.()).toBeUndefined();
+});
+test("advertises current server guidance and catalog only for visible tools", async () => {
+  const bridge = await createBridge();
+  const abort = new AbortController();
+  const dispose = bridge.begin({
+    tools: [
+      { type: "function", name: "docs_search", description: "Search docs", inputSchema: { type: "object" } },
+      { type: "function", name: "execute", description: "Run code", inputSchema: { type: "object" } },
+    ],
+    guidance: { execute: "execute", catalog: "CATALOG", servers: [
+      { name: "docs", instructions: "Use the index", tools: ["docs_search", "docs_hidden"] },
+      { name: "hidden", instructions: "SECRET STALE", tools: ["old_name"] },
+    ] },
+    emit: () => {}, signal: abort.signal, ready: () => true,
+  });
+  const header = bridge.server.headers[0]!;
+  const request = async (method: string) => (await (await fetch(bridge.server.url, {
+    method: "POST", headers: { [header.name]: header.value },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+  })).json()) as { result: { instructions?: string; tools?: { name: string; description?: string }[] } };
+  try {
+    const init = (await request("initialize")).result.instructions!;
+    expect(init).toContain("docs_search");
+    expect(init).toContain("Use the index");
+    expect(init).not.toContain("docs_hidden");
+    expect(init).not.toContain("SECRET STALE");
+    const tools = (await request("tools/list")).result.tools!;
+    expect(tools.find((tool) => tool.name === "docs_search")?.description).toContain("Use the index");
+    expect(tools.find((tool) => tool.name === "execute")?.description).toContain("CATALOG");
+    expect(tools.find((tool) => tool.name === "docs_search")?.description).not.toContain("CATALOG");
+    abort.abort();
+    expect((await request("initialize")).result.instructions).toBeUndefined();
+    expect((await request("tools/list")).result.tools).toEqual([]);
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
+
+test("does not attach ambiguous server claims or stale guidance to another turn", async () => {
+  const bridge = await createBridge();
+  const header = bridge.server.headers[0]!;
+  const request = async (method: string) => (await (await fetch(bridge.server.url, {
+    method: "POST", headers: { [header.name]: header.value },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+  })).json()) as { result: { instructions?: string; tools?: { name: string; description?: string }[] } };
+  const base: Parameters<typeof bridge.begin>[0] = { tools: [
+    { type: "function", name: "shared", inputSchema: { type: "object" } },
+    { type: "function", name: "execute", inputSchema: { type: "object" } },
+  ], emit: () => {}, signal: new AbortController().signal, ready: () => true };
+  const dispose = bridge.begin({ ...base, guidance: { execute: "execute", servers: [
+    { name: "one", instructions: "ONE", tools: ["shared"] },
+    { name: "two", instructions: "TWO", tools: ["shared"] },
+    { name: "mode", instructions: "MODE", tools: [], namespace: "mode" },
+  ] } });
+  try {
+    const instructions = (await request("initialize")).result.instructions!;
+    expect(instructions).toContain("mode");
+    expect(instructions).not.toContain("ONE");
+    expect(instructions).not.toContain("TWO");
+    const listed = (await request("tools/list")).result.tools!;
+    expect(listed.find(tool => tool.name === "execute")?.description).toContain("MODE");
+    dispose();
+    const end = bridge.begin(base);
+    try {
+      expect((await request("initialize")).result.instructions).toBeUndefined();
+      const tools = (await request("tools/list")).result.tools!;
+      expect(tools.find((tool) => tool.name === "execute")?.description).toContain("return search(");
+      expect(tools.find((tool) => tool.name === "shared")?.description).toBeUndefined();
+    } finally { end(); }
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
+
+test("bounds aggregate UTF-8 guidance and prioritizes discovery and catalog on the execute alias", async () => {
+  const bridge = await createBridge();
+  const servers = Array.from({ length: 30 }, (_, i) => ({
+    name: `server${i}`, instructions: `BEGIN${i}:${"界".repeat(1000)}:END${i}`,
+    tools: [`tool${i}`], namespace: `namespace${i}`,
+  }));
+  const catalog = `CATALOG:${"x".repeat(48_000)}:ENDCATALOG`;
+  const dispose = bridge.begin({
+    tools: [
+      ...servers.map((server) => ({ type: "function" as const, name: server.tools[0]!, inputSchema: { type: "object" as const } })),
+      { type: "function", name: "run_code", inputSchema: { type: "object" } },
+      { type: "function", name: "execute", inputSchema: { type: "object" } },
+    ],
+    guidance: { execute: "run_code", catalog, servers },
+    emit: () => {}, signal: new AbortController().signal, ready: () => true,
+  });
+  const header = bridge.server.headers[0]!;
+  const request = async (method: string) => (await (await fetch(bridge.server.url, {
+    method: "POST", headers: { [header.name]: header.value },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+  })).json()) as { result: { instructions?: string; tools?: { name: string; description?: string }[] } };
+  try {
+    const instructions = (await request("initialize")).result.instructions!;
+    expect(Buffer.byteLength(instructions)).toBeLessThanOrEqual(65_536);
+    for (let i = 0; i < servers.length; i++) {
+      expect(instructions.includes(`BEGIN${i}:`)).toBe(instructions.includes(`:END${i}`));
+    }
+    const tools = (await request("tools/list")).result.tools!;
+    const added = tools.map((tool) => tool.description ?? "").join("");
+    expect(Buffer.byteLength(added)).toBeLessThanOrEqual(65_536);
+    const alias = tools.find((tool) => tool.name === "run_code")?.description;
+    expect(alias).toContain("return search(");
+    expect(alias).toContain(catalog);
+    expect(tools.find((tool) => tool.name === "execute")?.description).toBeUndefined();
+    for (let i = 0; i < servers.length; i++) {
+      expect(added.includes(`BEGIN${i}:`)).toBe(added.includes(`:END${i}`));
+    }
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
+
+test("does not infer an execute tool when host guidance omits its name", async () => {
+  const bridge = await createBridge();
+  const dispose = bridge.begin({
+    tools: [{ type: "function", name: "execute", inputSchema: { type: "object" } }],
+    guidance: { catalog: "CATALOG", servers: [{ name: "hidden", instructions: "SECRET", tools: [], namespace: "hidden" }] },
+    emit: () => {}, signal: new AbortController().signal, ready: () => true,
+  });
+  const header = bridge.server.headers[0]!;
+  const request = async (method: string) => (await (await fetch(bridge.server.url, {
+    method: "POST", headers: { [header.name]: header.value },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+  })).json()) as { result: { instructions?: string; tools?: { description?: string }[] } };
+  try {
+    expect((await request("initialize")).result.instructions).toBeUndefined();
+    expect((await request("tools/list")).result.tools?.[0]?.description).toBeUndefined();
+  } finally {
+    dispose();
+    await bridge.close();
+  }
+});
 
 test("lists tools before activation and settles a native call once", async () => {
   const bridge = await createBridge();

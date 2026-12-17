@@ -1,5 +1,6 @@
 import type { McpServerHttp, RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
 import type { LanguageModelV3FunctionTool, LanguageModelV3StreamPart } from "@ai-sdk/provider";
+import type { ToolGuidance } from "./bridge/guidance.js";
 
 export interface AgentModel { readonly slug: string; readonly name: string }
 export type ToolCallStatus = "pending" | "in_progress" | "completed" | "failed";
@@ -39,6 +40,7 @@ export interface PageAnswer {
 }
 /** What the user submitted for one request: the parts to send and the stored ids of the messages they came from. */
 export interface SubmittedInput {
+  readonly guidance?: () => ToolGuidance | undefined;
   readonly continuity?: Continuity;
   readonly previousPlan?: string;
   readonly parts: readonly PromptPart[];
@@ -138,6 +140,7 @@ export interface TurnRequest {
   readonly continuity?: Continuity;
   readonly previousPlan?: string;
   readonly native?: {
+    readonly guidance?: ToolGuidance;
     readonly tools: readonly LanguageModelV3FunctionTool[];
     readonly emit: (part: LanguageModelV3StreamPart) => void;
   };
