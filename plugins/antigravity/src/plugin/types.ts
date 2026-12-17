@@ -124,8 +124,11 @@ export interface ConversationStore {
 export type ConversationState = "continued" | "resumed" | "fresh";
 export interface Continuity {
   readonly marker: string;
-  prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean }): Promise<{
+  prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean; embedded?: boolean; verifiedPages?: boolean }): Promise<{
     history: string | undefined;
+    omittedBackground?: boolean;
+    omittedInstruction?: PromptPart;
+    claimBackground?(): boolean;
     remaining: number;
     reserve(): Promise<() => Promise<void>>;
     recordSteer(messageID: string, text: string): Promise<void>;

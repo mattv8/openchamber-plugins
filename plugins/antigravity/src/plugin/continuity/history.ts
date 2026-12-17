@@ -4,7 +4,7 @@ type ObjectValue = Record<string, unknown>;
 type Entry = { role: "user" | "assistant" | "tool"; text: string };
 
 const SELECTORS = new Set(["model-switched", "agent-switched", "idle"]);
-const SECRET = /(?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|authorization)\b["']?\s*[:=]\s*["']?\S+|\bbearer\s+[a-z0-9._~+/=-]{8,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_)[a-z0-9_-]{16,})/i;
+export const SECRET = /(?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|authorization)\b["']?\s*[:=]\s*["']?\S+|\bbearer\s+[a-z0-9._~+/=-]{8,}|-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\b(?:sk-|ghp_|github_pat_)[a-z0-9_-]{16,})/i;
 
 function object(value: unknown): value is ObjectValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);

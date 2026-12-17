@@ -811,6 +811,87 @@ test("a request message without an id is skipped and the user message next to it
   expect(sent).not.toContain("SYSTEM UPDATE");
 });
 
+test.each(["oversized", "unsupported"])("a %s report leaves a simultaneous user submission intact", async condition => {
+  const { fake, logPath } = await start({ cache: CACHE, ...(condition === "oversized" ? { agentMode: "embedded-context" } : {}) });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "submission");
+  const text = "report".repeat(condition === "oversized" ? 30000 : 1);
+  fake.setStoredRecords(SESSION_ID, [
+    { id: "submission", type: "user", text: "new instruction" },
+    { id: "report", type: "synthetic", text, metadata: { source: "subagent", childID: "child" } },
+  ]);
+  const event = { ...request([requestMessage("submission", "user", "new instruction"), requestMessage("report", "user", text)]), agent: "build", tools: {} };
+  Object.defineProperty(event, Symbol.for("@opencode/plugin/background-delivery"), { value: () => ["report"] });
+  const token = (await fake.fireSession("context", event)).options[INPUT_OPTION];
+  if (typeof token !== "string") throw new Error("Missing input token");
+  const parts = await runTurn(model, await turnFor(fake, token), userPrompt("new instruction"));
+  expect(textOf(parts)).toContain("background result");
+  expect(promptRecord(await readRecords(logPath))?.params.prompt).toEqual([{ type: "text", text: "new instruction" }]);
+});
+
+test.each([true, false])("a report and Build approval respect the outbox and verified plan, failed read: %s", async failed => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "approval");
+  const records = [
+    { id: "plan", type: "assistant", agent: "plan", model: MODEL_REF, finish: "stop",
+      content: [{ type: "text", text: "VERIFIED PLAN" }],
+      native: { acpBackend: "antigravity", acp: { openCodeSessionID: SESSION_ID, cwd: dir, cursor: "plan" } } },
+    { id: "approval", type: "user", text: "implement" },
+    { id: "result", type: "synthetic", text: "REPORT", metadata: { source: "subagent", childID: "child" } },
+  ];
+  fake.setStoredRecords(SESSION_ID, records);
+  if (failed) fake.failReads(OUTBOX_KEY);
+  const event = { ...request([requestMessage("plan", "assistant", "VERIFIED PLAN"), requestMessage("approval", "user", "implement"),
+    requestMessage("result", "user", "REPORT")]), agent: "build", tools: {} };
+  Object.defineProperty(event, Symbol.for("@opencode/plugin/background-delivery"), { value: () => ["result"] });
+  const context = fake.fireSession("context", event);
+  if (failed) {
+    await expect(context).rejects.toThrow("pending messages");
+    expect(await promptCount(logPath)).toBe(0);
+    return;
+  }
+  const token = (await context).options[INPUT_OPTION];
+  if (typeof token !== "string") throw new Error("Missing input token");
+  await runTurn(model, await turnFor(fake, token), userPrompt("implement"));
+  const sent = JSON.stringify(promptRecord(await readRecords(logPath))?.params.prompt);
+  for (const value of ["VERIFIED PLAN", "implement", "REPORT"]) expect(sent).toContain(value);
+});
+
+test.each([false, true])("a live background report reaches ACP once as context, unverified page: %s", async withPage => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  const text = '<background-result kind="subagent" sessionID="ses_child" state="completed" description="review">review ready</background-result>';
+  const records = [{ id: "msg-report", type: "synthetic", text, metadata: { source: "subagent", childID: "ses_child", agent: "critic", state: "completed" } }];
+  let available = true;
+  const messages = [requestMessage("msg-report", "user", text)];
+  const page = { id: "page", type: "synthetic", text: "UNVERIFIED PAGE", metadata: { source: "openchamber-page-answer", callId: "call", outcome: "answered" } };
+  if (withPage) messages.push(requestMessage(page.id, "user", page.text));
+  const event = { ...request(messages), agent: "build", tools: {} };
+  fake.setStoredRecords(SESSION_ID, withPage ? [...records, page] : records);
+  Object.defineProperty(event, Symbol.for("@opencode/plugin/background-delivery"), {
+    value(mode: string) {
+      if (!available) return [];
+      if (mode === "claim") available = false;
+      return ["msg-report"];
+    },
+  });
+  const offerReport = async () => {
+    const token = (await fake.fireSession("context", event)).options[INPUT_OPTION];
+    if (typeof token !== "string") throw new Error("Missing input token");
+    return turnFor(fake, token);
+  };
+  await runTurn(model, await offerReport(), userPrompt(text));
+  expect(await promptCount(logPath)).toBe(1);
+  const prompt = promptRecord(await readRecords(logPath))?.params.prompt;
+  expect(JSON.stringify(prompt)).not.toContain(page.text);
+  expect(prompt).toMatchObject([{ type: "resource", resource: { text: expect.stringContaining("review ready") } }, { type: "text" }]);
+  const replay = await runTurn(model, await offerReport(), userPrompt(text));
+  if (withPage) expect(textOf(replay)).toContain("could not be confirmed");
+  else noticeOnly(replay);
+  expect(await promptCount(logPath)).toBe(1);
+});
+
 test("a request whose only new message is synthetic sends nothing and says so", async () => {
   const { fake, logPath } = await start({ cache: CACHE });
   const model = await openModel(fake);
@@ -829,7 +910,7 @@ test("a request whose only new message is synthetic sends nothing and says so", 
   expect(fake.storage.has(CONVERSATION_KEY)).toBe(false);
 });
 
-test("a verified page answer survives outbox storage failure and a consumed replay is not sent", async () => {
+test.each([false, true])("a verified page answer survives storage failure or a large report, with report: %s", async withReport => {
   let claimed = false;
   const token = randomUUID();
   const modes: string[] = [];
@@ -850,13 +931,22 @@ test("a verified page answer survives outbox storage failure and a consumed repl
   cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("listener missing");
-  const { fake, logPath } = await start({ cache: CACHE, callbackURL: `http://127.0.0.1:${address.port}/api/openchamber/agent-tool`, callbackToken: token });
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context", callbackURL: `http://127.0.0.1:${address.port}/api/openchamber/agent-tool`, callbackToken: token });
   const model = await openModel(fake);
-  fake.failWrites(OUTBOX_KEY);
+  if (!withReport) fake.failWrites(OUTBOX_KEY);
   const records = [{ id: "page", type: "synthetic", text: "selected blue", metadata: { source: "openchamber-page-answer", callId: "call", outcome: "answered" } }];
   const messages: Messages = [requestMessage("page", "user", "selected blue")];
-  await runTurn(model, await offerTurn(fake, records, messages), userPrompt("ignored"));
+  if (withReport) {
+    const report = { id: "large", type: "synthetic", text: "x".repeat(140000), metadata: { source: "subagent" } };
+    fake.setStoredRecords(SESSION_ID, [...records, report]);
+    const event = { ...request([...messages, requestMessage(report.id, "user", report.text)]), agent: "build", tools: {} };
+    Object.defineProperty(event, Symbol.for("@opencode/plugin/background-delivery"), { value: () => ["large"] });
+    const key = (await fake.fireSession("context", event)).options[INPUT_OPTION];
+    if (typeof key !== "string") throw new Error("Missing input token");
+    await runTurn(model, await turnFor(fake, key), userPrompt("ignored"));
+  } else await runTurn(model, await offerTurn(fake, records, messages), userPrompt("ignored"));
   const log = await readRecords(logPath);
+  expect(JSON.stringify(promptRecord(log)?.params)).not.toContain("attached background results");
   expect(JSON.stringify(promptRecord(log)?.params)).toContain("selected blue");
   expect(JSON.stringify(log)).not.toContain(token);
   const replay = await runTurn(model, await offerTurn(fake, records, messages), userPrompt("ignored"));
