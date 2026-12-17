@@ -4,6 +4,7 @@ import { resolveBinary } from "./acp/binary.js";
 import { startAgent } from "./acp/client.js";
 import { createSessionLayer } from "./acp/session.js";
 import { protectBridgedPages } from "./bridged-pages.js";
+import { captureToolGuidance } from "./bridge/guidance.js";
 import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
 import { createConversationStore } from "./conversation-store.js";
 import { continuity, forgetCheckpoint } from "./continuity/turn.js";
@@ -204,7 +205,8 @@ async function submittedFor(ctx: PluginContext, outbox: Outbox, event: { session
   } : undefined;
   const parts = instruction ? [...input.parts, instruction] : input.parts;
   const submission = { ...input, parts, ...(plan && input.messageIDs.length ? { previousPlan: plan } : {}) };
-  return { ...submission, continuity: continuity(ctx, {
+  const guidance = captureToolGuidance(event);
+  return { ...submission, ...(guidance ? { guidance } : {}), continuity: continuity(ctx, {
     sessionID, input: submission, records: storedList(records) ?? [], messages, remaining, background, instruction,
   }) };
 }

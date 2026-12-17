@@ -4,9 +4,11 @@ import type { ServerResponse } from "node:http";
 import type { McpServerHttp } from "@agentclientprotocol/sdk";
 import type { LanguageModelV3FunctionTool, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { authorized } from "./auth.js";
+import type { ToolGuidance } from "./guidance.js";
 
 const DEADLINE_MS = 175_000;
 const MAX_BODY_BYTES = 1_048_576;
+const MAX_GUIDANCE_BYTES = 65_536;
 type Part = LanguageModelV3StreamPart;
 type Settlement =
   | { status: "completed"; content: readonly ({ type: "text"; text: string } | { type: "file"; uri: string; mime: string; name?: string })[]; metadata?: unknown }
@@ -17,6 +19,7 @@ type Turn = {
   emit: (part: Part) => void;
   signal: AbortSignal;
   ready: () => boolean;
+  guidance?: ToolGuidance;
 };
 
 export type Bridge = {
@@ -47,6 +50,57 @@ function waitingForPage(name: string, args: Record<string, unknown>): boolean {
   const parameters = object(args.parameters) ? args.parameters : {};
   const value = { ...args, ...parameters }.awaitAnswer;
   return value === true || value === "true";
+}
+
+function visibleGuidance(turn: Turn | undefined): { instructions?: string; descriptions: Map<string, string> } {
+  const descriptions = new Map<string, string>();
+  if (!turn || turn.signal.aborted) return { descriptions };
+  const counts = new Map<string, number>();
+  for (const tool of turn.tools) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  const executeName = turn.guidance ? turn.guidance.execute : "execute";
+  const execute = executeName !== undefined && counts.get(executeName) === 1;
+  const claims = new Map<string, number>();
+  const namespaces = new Map<string, number>();
+  for (const server of turn.guidance?.servers ?? []) {
+    for (const name of new Set(server.tools)) claims.set(name, (claims.get(name) ?? 0) + 1);
+    if (server.namespace) namespaces.set(server.namespace, (namespaces.get(server.namespace) ?? 0) + 1);
+  }
+  const sections: string[] = [];
+  const notes: { direct: string[]; namespace: string | undefined; note: string; detail: string }[] = [];
+  let instructionBytes = 0;
+  for (const server of turn.guidance?.servers ?? []) {
+    const direct = [...new Set(server.tools)].filter((name) => counts.get(name) === 1 && claims.get(name) === 1);
+    const namespace = execute && server.namespace && namespaces.get(server.namespace) === 1 ? server.namespace : undefined;
+    if (!direct.length && !namespace) continue;
+    const targets = [direct.length ? `Direct tools: ${direct.join(", ")}` : "", namespace ? `Code Mode namespace: ${namespace}` : ""].filter(Boolean).join(". ");
+    const section = `MCP server ${server.name}. ${targets}\n${server.instructions}`;
+    const sectionBytes = Buffer.byteLength(section) + (sections.length ? 2 : 0);
+    if (instructionBytes + sectionBytes <= MAX_GUIDANCE_BYTES) {
+      sections.push(section);
+      instructionBytes += sectionBytes;
+    }
+    // Some clients surface only tool descriptions. Avoid repeating a server's entire inventory on every tool.
+    const note = `MCP server ${server.name}:\n${server.instructions}`;
+    const detail = note.length * direct.length <= 8000 ? note : `MCP server ${server.name}. See the server instructions.`;
+    notes.push({ direct, namespace, note, detail });
+  }
+  let descriptionBytes = 0;
+  const addDescription = (name: string, text: string) => {
+    const bytes = Buffer.byteLength(text) + 2;
+    if (descriptionBytes + bytes > MAX_GUIDANCE_BYTES) return;
+    const previous = descriptions.get(name);
+    descriptions.set(name, previous ? `${previous}\n\n${text}` : text);
+    descriptionBytes += bytes;
+  };
+  if (execute && executeName) {
+    addDescription(executeName, 'Discover MCP tools here with `return search("keyword")` or `return search({ namespace: "server" })`. Use the exact returned path and signature before calling a tool.');
+    if (turn.guidance?.catalog) addDescription(executeName, turn.guidance.catalog);
+  }
+  for (const { direct, namespace, note, detail } of notes) {
+    if (execute && executeName && namespace) addDescription(executeName, note.length <= 4000 ? note : `MCP namespace: ${namespace}`);
+    for (const name of direct) addDescription(name, detail);
+  }
+  return { ...(sections.length ? { instructions: sections.join("\n\n") } : {}), descriptions };
 }
 
 export async function createBridge(): Promise<Bridge> {
@@ -96,14 +150,19 @@ export async function createBridge(): Promise<Bridge> {
       if (turn) requests.set(id, null);
       if (message.method === "initialize") {
         const params = object(message.params) ? message.params : {};
-        reply(response, id, { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" } });
+        const { instructions } = visibleGuidance(turn);
+        reply(response, id, { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" }, ...(instructions ? { instructions } : {}) });
         return;
       }
       if (message.method === "tools/list") {
-        const tools = turn?.tools ?? [];
+        const tools = turn && !turn.signal.aborted ? turn.tools : [];
         const names = new Set(tools.map((tool) => tool.name));
         if (names.size !== tools.length) { fail(response, id, -32603, "Ambiguous tools"); return; }
-        reply(response, id, { tools: tools.map(({ name: toolName, description, inputSchema }) => ({ name: toolName, ...(description === undefined ? {} : { description }), inputSchema })) });
+        const { descriptions } = visibleGuidance(turn);
+        reply(response, id, { tools: tools.map(({ name: toolName, description, inputSchema }) => {
+          const combined = [description, descriptions.get(toolName)].filter(Boolean).join("\n\n");
+          return { name: toolName, ...(combined ? { description: combined } : {}), inputSchema };
+        }) });
         return;
       }
       if (message.method !== "tools/call") { fail(response, id, -32601, "Method not found"); return; }
