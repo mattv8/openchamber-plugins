@@ -634,11 +634,16 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
       const empty = emptySessions.get(request.sessionID) === conversation.sessionId;
       const continuity = await request.continuity?.prepare({
         sessionId: conversation.sessionId, generation: conversation.accountGeneration, fresh: empty, hasPlan: Boolean(request.previousPlan),
+        embedded: Boolean(conversation.connection.supportsEmbeddedContext),
+        verifiedPages: Boolean(observer.claimPages),
       });
       const history = continuity?.history;
       if (history && !conversation.connection.supportsEmbeddedContext) throw new Error("The Antigravity CLI cannot receive conversation history. Update the CLI or start a new session.");
       const previousPlan = empty && !history && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
       observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan || history));
+      if (continuity?.omittedBackground) {
+        observer.onUpdate({ kind: "message", text: "_Antigravity could not include the background result. Check the task for its output._\n\n" });
+      }
       if (request.slug !== conversation.model) {
         await control(conversation.connection, () => conversation.connection.setModel(conversation.sessionId, request.slug));
         conversation.model = request.slug;
@@ -677,6 +682,7 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
         if (!result && observer.claimPages) {
           try {
             parts = await observer.claimPages(controller.signal);
+            if (continuity?.omittedInstruction) parts = parts.filter(part => part !== continuity.omittedInstruction);
             if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
             if (!parts.length) throw new Error("Page answer delivery could not be confirmed. Please resend if needed.");
           } catch (error) {
@@ -707,6 +713,9 @@ export function createSessionLayer(options: SessionLayerOptions, timing: { cance
             const version = await requireAccount(request.sessionID, generation, conversation.accountGeneration);
             requireAccountVersion(request.sessionID, generation, version, conversation.accountGeneration);
             if (controller.signal.aborted) throw turn.stopped?.error ?? abortError();
+            if (continuity.claimBackground && !continuity.claimBackground()) {
+              throw new Error("Antigravity could not confirm delivery of the background result. Check the original task before retrying.");
+            }
           } catch (error) {
             await rollback?.();
             if (restore && !controller.signal.aborted && valid(request.sessionID, generation)) await restore();
