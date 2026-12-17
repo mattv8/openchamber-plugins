@@ -14298,7 +14298,7 @@ async function connectChild(child, options, exited) {
       pendingPrompts.delete(sessionId);
       await call(agent.request("session/close", { sessionId }));
     },
-    prompt: async ({ sessionId, parts, previousPlan, history, onUpdate, onSteer, signal }) => {
+    prompt: async ({ sessionId, parts, previousPlan, history, toolDirectory, onUpdate, onSteer, signal }) => {
       if (history !== undefined && (previousPlan !== undefined || !supportsEmbeddedContext)) {
         throw new Error("Antigravity cannot send conversation history with this prompt.");
       }
@@ -14349,6 +14349,8 @@ async function connectChild(child, options, exited) {
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/conversation-history.json", mimeType: "application/json", text: history } });
         } else if (supportsEmbeddedContext && previousPlan) {
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: previousPlan } });
+        } else if (supportsHttp && supportsEmbeddedContext && toolDirectory !== undefined && previousPlan === undefined) {
+          prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/available-mcp-tools.json", mimeType: "application/json", text: toolDirectory } });
         }
         pending = call(agent.request("session/prompt", { sessionId, prompt }), false).finally(() => {
           originalSettled = true;
@@ -14441,6 +14443,7 @@ function authorized(header, token, active) {
 // plugins/antigravity/src/plugin/bridge/index.ts
 var DEADLINE_MS = 175000;
 var MAX_BODY_BYTES = 1048576;
+var MAX_GUIDANCE_BYTES = 65536;
 function object5(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -14462,6 +14465,92 @@ function waitingForPage(name, args) {
   const parameters = object5(args.parameters) ? args.parameters : {};
   const value = { ...args, ...parameters }.awaitAnswer;
   return value === true || value === "true";
+}
+function visibleServers(turn) {
+  const counts = new Map;
+  for (const tool of turn.tools)
+    counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+  const executeName = turn.guidance ? turn.guidance.execute : "execute";
+  const execute = executeName !== undefined && counts.get(executeName) === 1 ? executeName : undefined;
+  const claims = new Map;
+  const namespaces = new Map;
+  for (const server of turn.guidance?.servers ?? []) {
+    for (const name of new Set(server.tools))
+      claims.set(name, (claims.get(name) ?? 0) + 1);
+    if (server.namespace)
+      namespaces.set(server.namespace, (namespaces.get(server.namespace) ?? 0) + 1);
+  }
+  const servers = (turn.guidance?.servers ?? []).map((server) => ({
+    server,
+    direct: [...new Set(server.tools)].filter((name) => counts.get(name) === 1 && claims.get(name) === 1),
+    namespace: execute && server.namespace && namespaces.get(server.namespace) === 1 ? server.namespace : undefined
+  }));
+  return { execute, servers, ambiguous: counts.size !== turn.tools.length };
+}
+function visibleGuidance(turn) {
+  const descriptions = new Map;
+  if (!turn || turn.signal.aborted)
+    return { descriptions };
+  const { execute, servers } = visibleServers(turn);
+  const sections = [];
+  const notes = [];
+  let instructionBytes = 0;
+  for (const { server, direct, namespace } of servers) {
+    if (!direct.length && !namespace)
+      continue;
+    const targets = [direct.length ? `Direct tools: ${direct.join(", ")}` : "", namespace ? `Code Mode namespace: ${namespace}` : ""].filter(Boolean).join(". ");
+    const section = `MCP server ${server.name}. ${targets}
+${server.instructions}`;
+    const sectionBytes = Buffer.byteLength(section) + (sections.length ? 2 : 0);
+    if (instructionBytes + sectionBytes <= MAX_GUIDANCE_BYTES) {
+      sections.push(section);
+      instructionBytes += sectionBytes;
+    }
+    const note = `MCP server ${server.name}:
+${server.instructions}`;
+    const detail = note.length * direct.length <= 8000 ? note : `MCP server ${server.name}. See the server instructions.`;
+    notes.push({ direct, namespace, note, detail });
+  }
+  let descriptionBytes = 0;
+  const addDescription = (name, text) => {
+    const bytes = Buffer.byteLength(text) + 2;
+    if (descriptionBytes + bytes > MAX_GUIDANCE_BYTES)
+      return;
+    const previous = descriptions.get(name);
+    descriptions.set(name, previous ? `${previous}
+
+${text}` : text);
+    descriptionBytes += bytes;
+  };
+  if (execute) {
+    addDescription(execute, 'Discover MCP tools here with `return search("keyword")` or `return search({ namespace: "server" })`. Use the exact returned path and signature before calling a tool.');
+    if (turn.guidance?.catalog)
+      addDescription(execute, turn.guidance.catalog);
+  }
+  for (const { direct, namespace, note, detail } of notes) {
+    if (execute && namespace)
+      addDescription(execute, note.length <= 4000 ? note : `MCP namespace: ${namespace}`);
+    for (const name of direct)
+      addDescription(name, detail);
+  }
+  return { ...sections.length ? { instructions: sections.join(`
+
+`) } : {}, descriptions };
+}
+function toolDirectory(turn) {
+  if (!turn || turn.signal.aborted || !turn.guidance)
+    return;
+  const { execute, servers, ambiguous } = visibleServers(turn);
+  if (ambiguous)
+    return;
+  const valid = (name) => /^[a-zA-Z0-9_.-]{1,128}$/.test(name);
+  const directTools = servers.flatMap(({ direct }) => direct.filter(valid));
+  const namespaces = servers.flatMap(({ namespace }) => namespace && valid(namespace) ? [namespace] : []);
+  const codeMode = execute && valid(execute) && namespaces.length ? { execute, namespaces } : undefined;
+  if (!directTools.length && !codeMode)
+    return;
+  const result = JSON.stringify({ directTools, ...codeMode ? { codeMode } : {} });
+  return Buffer.byteLength(result) <= 4096 ? result : undefined;
 }
 async function createBridge() {
   const token = randomBytes(32).toString("base64url");
@@ -14524,17 +14613,24 @@ async function createBridge() {
         requests.set(id, null);
       if (message.method === "initialize") {
         const params = object5(message.params) ? message.params : {};
-        reply(response, id, { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" } });
+        const { instructions } = visibleGuidance(turn);
+        reply(response, id, { protocolVersion: typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05", capabilities: { tools: {} }, serverInfo: { name, version: "1.0.0" }, ...instructions ? { instructions } : {} });
         return;
       }
       if (message.method === "tools/list") {
-        const tools = turn?.tools ?? [];
+        const tools = turn && !turn.signal.aborted ? turn.tools : [];
         const names = new Set(tools.map((tool) => tool.name));
         if (names.size !== tools.length) {
           fail2(response, id, -32603, "Ambiguous tools");
           return;
         }
-        reply(response, id, { tools: tools.map(({ name: toolName, description, inputSchema }) => ({ name: toolName, ...description === undefined ? {} : { description }, inputSchema })) });
+        const { descriptions } = visibleGuidance(turn);
+        reply(response, id, { tools: tools.map(({ name: toolName, description, inputSchema }) => {
+          const combined = [description, descriptions.get(toolName)].filter(Boolean).join(`
+
+`);
+          return { name: toolName, ...combined ? { description: combined } : {}, inputSchema };
+        }) });
         return;
       }
       if (message.method !== "tools/call") {
@@ -14621,6 +14717,9 @@ async function createBridge() {
       if (!active || serverName !== name || !current || current.signal.aborted || !current.ready())
         return false;
       return current.tools.filter((tool) => tool.name === toolName).length === 1;
+    },
+    directory() {
+      return toolDirectory(current);
     },
     begin(turn) {
       if (!active || current)
@@ -15533,6 +15632,9 @@ function createSessionLayer(options, timing = {}) {
       if (history && !conversation.connection.supportsEmbeddedContext)
         throw new Error("The Antigravity CLI cannot receive conversation history. Update the CLI or start a new session.");
       const previousPlan = empty && !history && conversation.connection.supportsEmbeddedContext ? request.previousPlan : undefined;
+      const directory = continuity && !history && !previousPlan && !continuity.omittedBackground && conversation.connection.supportsHttp && conversation.connection.supportsEmbeddedContext ? conversation.bridge?.directory() : undefined;
+      const directoryBytes = directory ? Buffer.byteLength(directory) : 0;
+      const toolDirectory = continuity && directoryBytes <= continuity.remaining ? directory : undefined;
       observer.onConversation(empty ? "fresh" : state, Boolean(previousPlan || history));
       if (continuity?.omittedBackground) {
         observer.onUpdate({ kind: "message", text: `_Antigravity could not include the background result. Check the task for its output._
@@ -15641,10 +15743,11 @@ function createSessionLayer(options, timing = {}) {
           sessionId: conversation.sessionId,
           ...!result && previousPlan ? { previousPlan } : {},
           ...!result && history ? { history } : {},
+          ...!result && toolDirectory ? { toolDirectory } : {},
           parts,
           signal: controller.signal,
           ...!result && continuity && observer.onSteer ? {
-            onSteer: (send) => observer.onSteer(send, () => conversation.active === turn && turn.state === "prompting" && !controller.signal.aborted && valid(request.sessionID, generation) && turn.permissions.size === 0 && turn.feedback.size === 0 && accountInvalidationVersion() === steeringAccountVersion && !accountChangePending(conversation.accountGeneration), async () => !request.native || !select || (await options.readOnly?.(request.agent, request.sessionID) ?? false) === readOnly, continuity.recordSteer, continuity.remaining)
+            onSteer: (send) => observer.onSteer(send, () => conversation.active === turn && turn.state === "prompting" && !controller.signal.aborted && valid(request.sessionID, generation) && turn.permissions.size === 0 && turn.feedback.size === 0 && accountInvalidationVersion() === steeringAccountVersion && !accountChangePending(conversation.accountGeneration), async () => !request.native || !select || (await options.readOnly?.(request.agent, request.sessionID) ?? false) === readOnly, continuity.recordSteer, continuity.remaining - (toolDirectory ? directoryBytes : 0))
           } : {},
           onUpdate: (update) => {
             if (update.kind === "tool-call" || update.kind === "tool-call-update")
@@ -15857,6 +15960,40 @@ function protectBridgedPages(editor) {
       });
     };
   });
+}
+
+// plugins/antigravity/src/plugin/bridge/guidance.ts
+function captureToolGuidance(event) {
+  if (typeof event !== "object" || event === null)
+    return;
+  const descriptor = Object.getOwnPropertyDescriptor(event, Symbol.for("@opencode/plugin/tool-guidance"));
+  if (!descriptor || descriptor.enumerable || !("value" in descriptor))
+    return;
+  const value = descriptor.value;
+  return () => parseToolGuidance(value);
+}
+function parseToolGuidance(value) {
+  if (typeof value !== "object" || value === null)
+    return;
+  const guidance = value;
+  const catalog = guidance.catalog;
+  const execute = guidance.execute;
+  if (execute !== undefined && typeof execute !== "string")
+    return;
+  if (catalog !== undefined && typeof catalog !== "string")
+    return;
+  if (!Array.isArray(guidance.servers))
+    return;
+  const servers = [];
+  for (const entry of guidance.servers) {
+    if (typeof entry !== "object" || entry === null)
+      return;
+    const server = entry;
+    if (typeof server.name !== "string" || typeof server.instructions !== "string" || !Array.isArray(server.tools) || !server.tools.every((name) => typeof name === "string") || server.namespace !== undefined && typeof server.namespace !== "string")
+      return;
+    servers.push({ name: server.name, instructions: server.instructions, tools: [...server.tools], ...server.namespace === undefined ? {} : { namespace: server.namespace } });
+  }
+  return { ...catalog === undefined ? {} : { catalog }, ...execute === undefined ? {} : { execute }, servers };
 }
 
 // plugins/antigravity/src/plugin/catalog.ts
@@ -16838,6 +16975,7 @@ function createLanguageModel(modelID, dependencies) {
             }
           };
           const capable = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/tool-settlement"))?.value === true;
+          const guidance = capable ? selectedInput.guidance?.() : undefined;
           const request = {
             sessionID,
             agent,
@@ -16846,6 +16984,7 @@ function createLanguageModel(modelID, dependencies) {
             ...selectedInput.continuity ? { continuity: selectedInput.continuity } : {},
             ...selectedInput.previousPlan && agent === "build" ? { previousPlan: selectedInput.previousPlan } : {},
             ...capable ? { native: {
+              ...guidance ? { guidance } : {},
               tools: (options.tools ?? []).filter((tool) => tool.type === "function"),
               emit(part) {
                 if (cancelled || ended || signal.aborted)
@@ -17870,7 +18009,8 @@ async function submittedFor(ctx, outbox, event, remaining) {
   } : undefined;
   const parts = instruction ? [...input.parts, instruction] : input.parts;
   const submission = { ...input, parts, ...plan && input.messageIDs.length ? { previousPlan: plan } : {} };
-  return { ...submission, continuity: continuity(ctx, {
+  const guidance = captureToolGuidance(event);
+  return { ...submission, ...guidance ? { guidance } : {}, continuity: continuity(ctx, {
     sessionID,
     input: submission,
     records: storedList(records) ?? [],
