@@ -29,3 +29,21 @@ test("reverted, edited, moved and invalidated conversations cannot reuse the cur
     expect(() => selectGap({ ...binding, [key]: "other" }, pending, records)).toThrow();
   }
 });
+
+test("a checkpoint verifies promoted steers and split assistant text in order", () => {
+  const steers = [{ id: "steer-1", text: digest("redirect") }, { id: "steer-2", text: digest("again") }];
+  const reservation = { ...pending, steers };
+  const segment = { id: "part-1", type: "assistant", model: { providerID: "antigravity" }, finish: "stop", rawFinish: "steered", content: [{ type: "text", text: "before" }] };
+  const first = { id: "steer-1", type: "user", text: "redirect" };
+  const second = { id: "steer-2", type: "user", text: "again" };
+  const final = { ...reply, native: { ...reply.native, replyDigest: digest("beforereply") } };
+  const history = [...prefix, segment, first, second, final, foreign];
+  expect(selectGap(binding, reservation, history)).toEqual([foreign]);
+  expect(() => selectGap(binding, reservation, [...prefix, segment, { ...first, text: "changed" }, second, final])).toThrow();
+  expect(() => selectGap(binding, reservation, [...prefix, segment, second, first, final])).toThrow();
+  expect(() => selectGap(binding, reservation, [...prefix, segment, first, final])).toThrow();
+  expect(() => selectGap(binding, reservation, [...prefix, segment, first, second, { ...final, native: reply.native }])).toThrow();
+  expect(() => selectGap(binding, reservation, [...prefix, segment, first, first, second, final])).toThrow();
+  expect(() => selectGap(binding, reservation, [...prefix, { ...segment, rawFinish: "end_turn" }, first, second, final])).toThrow();
+  expect(() => selectGap(binding, { ...reservation, steers: [steers[0], steers[0]] }, [...prefix, segment, first, second, final])).toThrow();
+});

@@ -91,7 +91,7 @@ export interface AgentConnection {
   selectMode?(sessionId: string, agent: string, readOnly: boolean): Promise<void>;
   setModel(sessionId: string, modelId: string): Promise<void>;
   closeSession(sessionId: string, reason?: "rebind"): Promise<void>;
-  prompt(input: { sessionId: string; previousPlan?: string; history?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; signal: AbortSignal }): Promise<TurnResult>;
+  prompt(input: { sessionId: string; previousPlan?: string; history?: string; parts: readonly PromptPart[]; onUpdate: (update: AgentUpdate) => void; onSteer?: (send: (text: string) => boolean) => (() => void); signal: AbortSignal }): Promise<TurnResult>;
   close(): Promise<void>;
 }
 export interface PermissionCheck {
@@ -126,7 +126,9 @@ export interface Continuity {
   readonly marker: string;
   prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean }): Promise<{
     history: string | undefined;
+    remaining: number;
     reserve(): Promise<() => Promise<void>>;
+    recordSteer(messageID: string, text: string): Promise<void>;
   }>;
 }
 export interface TurnRequest {
@@ -151,6 +153,8 @@ export interface TurnObserver {
    * fails before the first prompt is submitted.
    */
   beforePrompt(): Promise<void | (() => Promise<void>)>;
+  onSteer?(send: (text: string) => boolean, eligible: () => boolean, verify: () => Promise<boolean>, record: (messageID: string, text: string) => Promise<void>, remaining: number): () => void;
+  drainSteers?(): Promise<void>;
   claimPages?(signal: AbortSignal): Promise<readonly PromptPart[]>;
 }
 export interface SessionLayer {

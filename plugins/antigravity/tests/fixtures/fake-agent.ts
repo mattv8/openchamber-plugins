@@ -44,6 +44,9 @@ const models = {
 const selected = new Map<string, string>();
 const cancellations = new Map<string, () => void>();
 const directories = new Map<string, string>();
+const steering = new Map<string, (reason: "end_turn" | "cancelled") => void>();
+const rejectSteering = new Map<string, () => void>();
+const steeringDrains = new Map<string, () => void>();
 log("startup", { pid: process.pid, argv: process.argv.slice(2), envNames: Object.keys(process.env) });
 
 const agent = (connection: AgentSideConnection): Agent => {
@@ -53,6 +56,69 @@ const agent = (connection: AgentSideConnection): Agent => {
     log("session/prompt", params);
     const { sessionId } = params;
     const text = params.prompt.filter((part) => part.type === "text").map((part) => part.text).join(" ");
+    if (process.env.FAKE_AGY_MODE === "steer" && text === "hold for steering") {
+      return await new Promise<{ stopReason: "end_turn" | "cancelled" }>((resolve) => {
+        const finish = (stopReason: "end_turn" | "cancelled") => {
+          clearTimeout(timer);
+          steering.delete(sessionId);
+          cancellations.delete(sessionId);
+          resolve({ stopReason });
+        };
+        const timer = setTimeout(() => finish("end_turn"), 10_000);
+        steering.set(sessionId, finish);
+        cancellations.set(sessionId, () => finish("cancelled"));
+        void message(sessionId, "ready for steering");
+      });
+    }
+    if (process.env.FAKE_AGY_MODE === "steer" && text === "redirect to bravo" && steering.has(sessionId)) {
+      await message(sessionId, text);
+      steering.get(sessionId)?.("end_turn");
+      return { stopReason: "end_turn" as const };
+    }
+    if (process.env.FAKE_AGY_MODE === "steer" && (text === "[steer-many]" || text === "[steer-usage]" || text === "[steer-ignore]" || text === "[steer-reject]")) {
+      return await new Promise<{ stopReason: "end_turn" | "cancelled"; usage?: { totalTokens: number; inputTokens: number; outputTokens: number; thoughtTokens: number } }>((resolve, reject) => {
+        const finish = (stopReason: "end_turn" | "cancelled") => {
+          steering.delete(sessionId);
+          rejectSteering.delete(sessionId);
+          cancellations.delete(sessionId);
+          resolve({ stopReason, ...(text === "[steer-usage]" ? { usage: { totalTokens: 16, inputTokens: 10, outputTokens: 6, thoughtTokens: 2 } } : {}) });
+        };
+        steering.set(sessionId, finish);
+        if (text === "[steer-reject]") rejectSteering.set(sessionId, () => { steering.delete(sessionId); rejectSteering.delete(sessionId); reject(new Error("original failed")); });
+        cancellations.set(sessionId, () => { if (text !== "[steer-ignore]") finish("cancelled"); });
+        void message(sessionId, "ready for many");
+      });
+    }
+    if (process.env.FAKE_AGY_MODE === "steer" && text.startsWith("[steer:") && steering.has(sessionId)) {
+      if (text === "[steer:hang]") return await new Promise<never>(() => {});
+      if (text === "[steer:drain]") {
+        return await new Promise<{ stopReason: "cancelled" }>((resolve) => {
+          steeringDrains.set(sessionId, () => {
+            steeringDrains.delete(sessionId);
+            void message(sessionId, "steer drained").then(() => resolve({ stopReason: "cancelled" }));
+          });
+        });
+      }
+      if (text === "[steer:reject-original]") { rejectSteering.get(sessionId)?.(); return { stopReason: "end_turn" as const }; }
+      if (text === "[steer:fail]") throw new Error("steering failed");
+      if (text === "[steer:late-refusal]") {
+        steering.get(sessionId)?.("end_turn");
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+        return { stopReason: "refusal" as const };
+      }
+      if (text === "[steer:refusal]" || text === "[steer:cancelled]" || text === "[steer:max_tokens]") {
+        setTimeout(() => steering.get(sessionId)?.("end_turn"), 100);
+        return { stopReason: text.slice(7, -1) as "refusal" | "cancelled" | "max_tokens" };
+      }
+      if (text === "[steer:usage]") {
+        steering.get(sessionId)?.("end_turn");
+        return { stopReason: "end_turn" as const, usage: { totalTokens: 18, inputTokens: 10, outputTokens: 8, thoughtTokens: 1 } };
+      }
+      if (text === "[steer:third]") steering.get(sessionId)?.("end_turn");
+      await new Promise<void>((resolve) => setTimeout(resolve, text === "[steer:first]" ? 80 : 10));
+      await message(sessionId, text);
+      return { stopReason: "end_turn" as const };
+    }
     if (text.includes("[permission-mcp]")) {
       const args = { Arguments: {}, ServerName: "opencode", ToolName: "demo_marker" };
       const toolCall = {
@@ -178,7 +244,12 @@ const agent = (connection: AgentSideConnection): Agent => {
       if (process.env.FAKE_AGY_MODE === "exit-init") process.exit(1);
       if (process.env.FAKE_AGY_MODE === "auth-init") throw RequestError.authRequired();
       if (process.env.FAKE_AGY_MODE === "http-only") return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
-      return { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true, ...(process.env.FAKE_AGY_MODE === "embedded-context" ? { embeddedContext: true } : {}) }, sessionCapabilities: { resume: {}, close: {} } } };
+      const versions: Record<string, string> = { "steer-version": "1.5.29", "steer-disabled": "1.5.29", "steer-version-prefix": "v1.5.29", "steer-version-build": "v1.5.29+build.7", "steer-version-prerelease": "1.5.29-rc.1" };
+      const version = versions[process.env.FAKE_AGY_MODE ?? ""];
+      if (version) {
+        return { protocolVersion: 1, agentInfo: { name: "Antigravity ACP Server", version }, agentCapabilities: { ...(process.env.FAKE_AGY_MODE === "steer-disabled" ? { _meta: { antigravity: { midTurnSteer: false } } } : {}) } };
+      }
+      return { protocolVersion: 1, agentCapabilities: { ...(process.env.FAKE_AGY_MODE === "steer" ? { _meta: { antigravity: { midTurnSteer: true } } } : {}), promptCapabilities: { image: true, ...(process.env.FAKE_AGY_MODE === "embedded-context" ? { embeddedContext: true } : {}) }, sessionCapabilities: { resume: {}, close: {} } } };
     },
     authenticate: (params) => { log("authenticate", params); return {}; },
     newSession: async (params) => {
@@ -208,7 +279,7 @@ const agent = (connection: AgentSideConnection): Agent => {
     },
     extMethod: (method, params) => { log(method, params); if (method === "session/set_model" && typeof params.sessionId === "string" && typeof params.modelId === "string") selected.set(params.sessionId, params.modelId); return {}; },
     prompt,
-    cancel: (params) => { log("session/cancel", params); cancellations.get(params.sessionId)?.(); },
+    cancel: (params) => { log("session/cancel", params); cancellations.get(params.sessionId)?.(); steeringDrains.get(params.sessionId)?.(); },
   };
 };
 

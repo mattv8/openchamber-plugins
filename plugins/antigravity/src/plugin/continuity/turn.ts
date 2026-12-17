@@ -59,8 +59,21 @@ export function continuity(ctx: PluginContext, snapshot: Snapshot): Continuity {
       const remaining = snapshot.remaining - Buffer.byteLength(JSON.stringify(input.parts));
       const history = historyResource(gap, messages, Math.min(MAX_HISTORY_BYTES, remaining));
       const pending = checkpoint(binding, records, marker);
+      let expected: unknown = pending;
+      const steers: { id: string; text: string }[] = [];
       return {
         history,
+        remaining: Math.max(0, remaining - Buffer.byteLength(history ?? "")),
+        async recordSteer(messageID, text) {
+          await serialized(key, async () => {
+            const current = await ctx.storage.get(key);
+            if (digest(current) !== digest(expected) || steers.some(steer => steer.id === messageID)) return uncertain();
+            const next = { ...pending, steers: [...steers, { id: messageID, text: digest(text) }] };
+            await ctx.storage.set(key, next);
+            steers.push({ id: messageID, text: digest(text) });
+            expected = next;
+          });
+        },
         async reserve() {
           await serialized(key, async () => {
             if (digest([await ctx.storage.get(key)]) !== digest([saved])) return uncertain();

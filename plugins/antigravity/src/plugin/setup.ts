@@ -17,7 +17,7 @@ import { allowsTodos, isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
 import { localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
-import { createInputRegistry, createOutbox, firstSubmittedText, pageCandidates, previousPlan, storedList, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
+import { createInputRegistry, createOutbox, firstSubmittedText, interruptedSteeringIDs, pageCandidates, previousPlan, storedList, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
 
 const PLUGIN_ID = "openchamber.antigravity";
@@ -176,6 +176,18 @@ async function submittedFor(ctx: PluginContext, outbox: Outbox, sessionID: strin
     pending = [];
   }
   const records = await storedRecords(ctx, sessionID);
+  if (!storedList(records)) return undefined;
+  const interrupted = interruptedSteeringIDs(records);
+  if (!interrupted) throw new Error("Antigravity could not verify interrupted steering delivery. Start a new session.");
+  const uncertain = pending.filter(id => interrupted.includes(id));
+  if (uncertain.length) {
+    try {
+      await outbox.handedOver(sessionID, uncertain);
+    } catch {
+      throw new Error("Antigravity could not record interrupted steering delivery. Start a new session.");
+    }
+    pending = pending.filter(id => !interrupted.includes(id));
+  }
   const input = submittedInput(messages, records, pending, pageCandidates(messages, records));
   if (!input?.parts.length) return input;
   const plan = previousPlan(records, messages, { sessionID, directory: ctx.location.directory });
@@ -206,6 +218,11 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
           groups: () => state.groups,
           takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
           beforeSend: (sessionID, messageIDs) => recordHandover(inputs.outbox, sessionID, messageIDs),
+          steering: {
+            owned: () => state.owned,
+            pending: (sessionID) => inputs.outbox.pending(sessionID),
+            handover: (sessionID, messageID) => inputs.outbox.handedOver(sessionID, [messageID]),
+          },
           pageAnswers,
           canShowTodos,
         }),

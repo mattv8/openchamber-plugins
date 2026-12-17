@@ -110,6 +110,25 @@ export function storedList(storedRecords: unknown): unknown[] | undefined {
   return undefined;
 }
 
+export function interruptedSteeringIDs(storedRecords: unknown): string[] | undefined {
+  const records = storedList(storedRecords);
+  if (!records) return undefined;
+  const ids = new Set<string>();
+  for (const record of records) {
+    if (!isRecord(record) || !isRecord(record.metadata)) continue;
+    if (record.type === "user" && record.metadata.opencodeMidTurn === true) {
+      if (typeof record.id !== "string" || !record.id) return undefined;
+      ids.add(record.id);
+    }
+    if (record.type !== "synthetic" || record.metadata.notice !== "steering-interrupted") continue;
+    const interrupted = record.metadata.steeringMessageIDs;
+    if (!Array.isArray(interrupted) || !interrupted.length ||
+        interrupted.some(id => typeof id !== "string" || !id)) return undefined;
+    for (const id of interrupted) ids.add(id);
+  }
+  return [...ids];
+}
+
 // A fork checkpoint can identify visible text in this session. It cannot authorize resuming an ACP ID.
 export function previousPlan(stored: unknown, messages: readonly RequestMessage[], location: { sessionID: string; directory: string }): string | undefined {
   const reply = storedList(stored)?.slice().reverse().find((item) => isRecord(item) && item.type === "assistant");

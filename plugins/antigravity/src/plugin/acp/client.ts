@@ -1,5 +1,5 @@
 import { client, ndJsonStream } from "@agentclientprotocol/sdk";
-import type { AnyMessage, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate, ToolCallUpdate, ContentBlock, ToolKind, ToolCallStatus as AcpToolStatus } from "@agentclientprotocol/sdk";
+import type { AnyMessage, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionUpdate, ToolCallUpdate, ContentBlock, ToolKind, ToolCallStatus as AcpToolStatus } from "@agentclientprotocol/sdk";
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { Readable, Writable } from "node:stream";
@@ -92,6 +92,18 @@ function toContent(part: PromptPart, images: boolean): ContentBlock {
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function supportsSteering(initialized: unknown): boolean {
+  const response = record(initialized);
+  const capability = record(record(record(response?.agentCapabilities)?._meta)?.antigravity)?.midTurnSteer;
+  if (typeof capability === "boolean") return capability;
+  const info = record(response?.agentInfo);
+  if (info?.name !== "Antigravity ACP Server" || typeof info.version !== "string") return false;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(info.version);
+  if (!match) return false;
+  const [major, minor, patch] = match.slice(1).map(Number) as [number, number, number];
+  return major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 29)));
 }
 
 function conflictingRelay(params: unknown): boolean {
@@ -280,6 +292,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
   const supportsEmbeddedContext = initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true;
   const sessions = initialized.agentCapabilities?.sessionCapabilities;
   const supportsHttp = initialized.agentCapabilities?.mcpCapabilities?.http === true;
+  const canSteer = supportsSteering(initialized);
   return {
     supportsHttp,
     supportsEmbeddedContext,
@@ -316,7 +329,7 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       pendingPrompts.delete(sessionId);
       await call(agent.request("session/close", { sessionId }));
     },
-    prompt: async ({ sessionId, parts, previousPlan, history, onUpdate, signal }) => {
+    prompt: async ({ sessionId, parts, previousPlan, history, onUpdate, onSteer, signal }) => {
       if (history !== undefined && (previousPlan !== undefined || !supportsEmbeddedContext)) {
         throw new Error("Antigravity cannot send conversation history with this prompt.");
       }
@@ -333,8 +346,24 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
       };
       listeners.set(sessionId, listener);
       const abandoned = new Promise<never>((_resolve, reject) => { pendingPrompts.set(sessionId, reject); });
-      const cancel = (): void => { void agent.notify("session/cancel", { sessionId }).catch(() => {}); };
+      let cancelled = false;
+      const cancel = (): void => { if (!cancelled) { cancelled = true; void agent.notify("session/cancel", { sessionId }).catch(() => {}); } };
       signal.addEventListener("abort", cancel, { once: true });
+      let active = false;
+      let unregister: (() => void) | undefined;
+      const stopAdmission = (): void => {
+        active = false;
+        const stop = unregister;
+        unregister = undefined;
+        stop?.();
+      };
+      const steers: Promise<PromptResponse>[] = [];
+      const outstanding = new Set<Promise<PromptResponse>>();
+      let attemptedSteer = false;
+      let originalSettled = false;
+      let pending: Promise<PromptResponse> | undefined;
+      let failSteer!: (error: unknown) => void;
+      const steeringFailure = new Promise<never>((_resolve, reject) => { failSteer = reject; });
       try {
         const prompt = parts.map((part) => toContent(part, images));
         if (history !== undefined) {
@@ -342,16 +371,52 @@ async function connectChild(child: ChildProcessWithoutNullStreams, options: Star
         } else if (supportsEmbeddedContext && previousPlan) {
           prompt.unshift({ type: "resource", resource: { uri: "openchamber://context/previous-assistant-plan.md", mimeType: "text/markdown", text: previousPlan } });
         }
-        const pending = call(agent.request("session/prompt", { sessionId, prompt }), false);
+        pending = call(agent.request("session/prompt", { sessionId, prompt }), false).finally(() => { originalSettled = true; stopAdmission(); });
+        void pending.catch(() => {});
+        active = !signal.aborted;
+        if (canSteer && onSteer && active) {
+          unregister = onSteer((text) => {
+            if (!active || signal.aborted) return false;
+            attemptedSteer = true;
+            try {
+              const steer = call(agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] }), false).then((response) => {
+                if (response.stopReason !== "end_turn") throw new AgentFailure("other", "Antigravity did not complete a steering request.");
+                return response;
+              });
+              steers.push(steer);
+              outstanding.add(steer);
+              void steer.then(() => { outstanding.delete(steer); }, () => { outstanding.delete(steer); });
+              void steer.catch(failSteer);
+            } catch (error) { failSteer(error); }
+            return true;
+          });
+        }
         if (signal.aborted) cancel();
-        const result = await Promise.race([pending, abandoned]);
-        const output = result.usage?.outputTokens;
-        const thought = result.usage?.thoughtTokens;
-        const usage = typeof output === "number" && Number.isFinite(output)
-          ? { output, thought: typeof thought === "number" && Number.isFinite(thought) ? thought : 0 }
-          : undefined;
+        const result = await Promise.race([pending, abandoned, steeringFailure]);
+        const replies = await Promise.race([Promise.all(steers), abandoned, steeringFailure]);
+        const usage = [result, ...replies].reduce<{ output: number; thought: number } | undefined>((largest, reply) => {
+          const output = reply.usage?.outputTokens;
+          const thought = reply.usage?.thoughtTokens;
+          if (typeof output !== "number" || !Number.isFinite(output)) return largest;
+          const validThought = typeof thought === "number" && Number.isFinite(thought) ? thought : 0;
+          return largest ? { output: Math.max(largest.output, output), thought: Math.max(largest.thought, validThought) } : { output, thought: validThought };
+        }, undefined);
         return { stopReason: result.stopReason, usage, contextTokens, ...(contextWindow === undefined ? {} : { contextWindow }) };
+      } catch (error) {
+        stopAdmission();
+        if (attemptedSteer && pending && (!originalSettled || outstanding.size > 0)) {
+          cancel();
+          const draining = Promise.allSettled([pending, ...outstanding]);
+          try { await call(draining); } catch {
+            if (!originalSettled || outstanding.size > 0) {
+              await terminateTree(child);
+              await draining;
+            }
+          }
+        }
+        throw error;
       } finally {
+        stopAdmission();
         signal.removeEventListener("abort", cancel);
         if (listeners.get(sessionId) === listener) listeners.delete(sessionId);
         pendingPrompts.delete(sessionId);
