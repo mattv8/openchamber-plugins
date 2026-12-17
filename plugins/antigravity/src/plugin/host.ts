@@ -6,6 +6,7 @@ export interface Registration {
 }
 
 export interface ProviderInfo {
+  readonly settings?: Record<string, unknown>;
   readonly id: string;
   readonly name: string;
   readonly activation: "auto" | "enabled" | "disabled";

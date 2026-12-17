@@ -350,10 +350,32 @@ test("offers no provider and sets no title without a binary or cached models", a
   expect(input.result).toBeUndefined();
 });
 
+test("a cached SDK cannot consume a replacement plugin's submission", async () => {
+  const cache = new Map<string, Awaited<ReturnType<typeof openModel>>>();
+  async function resolveModel(fake: FakeContext) {
+    const info = fake.runTransform()[0]!.info;
+    const key = JSON.stringify([info.id, info.package, info.settings]);
+    if (!cache.has(key)) cache.set(key, await openModel(fake));
+    return cache.get(key)!;
+  }
+  const first = await start({ cache: CACHE });
+  const original = await resolveModel(first.fake);
+  expect(await resolveModel(first.fake)).toBe(original);
+  await first.cleanup?.();
+  const { fake, logPath } = await start({ cache: CACHE, carry: first.fake, existingConnection: true });
+  const model = await resolveModel(fake);
+  const parts = await runTurn(model, await submit(fake, "after update"), userPrompt("after update"));
+  expect(textOf(parts)).toContain("echo: after update");
+  expect(await promptCount(logPath)).toBe(1);
+});
+
 test("offers cached models grouped into one model with effort variants", async () => {
   const { fake } = await start({ binary: { present: false }, cache: CACHE });
   const [added] = fake.runTransform();
-  expect(added?.info).toEqual({ id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE });
+  expect(added?.info).toEqual({
+    id: PROVIDER_ID, name: PROVIDER_NAME, activation: "enabled", package: PROVIDER_PACKAGE,
+    settings: { openchamberAntigravityActivation: expect.any(String) },
+  });
   expect(added?.models.map((model) => model.id)).toEqual(["gemini-4-neon", "gemini-pro-orchestrator"]);
   expect(added?.models[0]?.name).toBe("Gemini 4 Neon");
   expect(added?.models[0]?.variants.map((variant) => variant.id)).toEqual(["low", "high"]);
