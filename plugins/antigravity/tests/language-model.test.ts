@@ -317,6 +317,31 @@ test("concurrent streams retain their own message IDs in reverse send order", as
   expect(delivered).toEqual([["same", ["three"]], ["same", ["one", "two"]]]);
 });
 
+test("MCP guidance follows the active native turn and stays out of user prompts", async () => {
+  const guidance = { servers: [{ name: "fixture", instructions: "Look up a symbol", tools: ["fixture_lookup"] }] };
+  const seen: unknown[] = [];
+  const model = createLanguageModel("m", {
+    groups: () => [],
+    takeInput: token => ({
+      parts: [{ kind: "text", text: "hello" }], messageIDs: ["id"], ...(token === "first" ? { guidance: () => guidance } : {}),
+    }),
+    run: async request => {
+      seen.push(request.native?.guidance);
+      expect(request.prompt).toEqual([{ kind: "text", text: "hello" }]);
+      return turn;
+    },
+  });
+  for (const token of ["first", "second"]) {
+    const input = options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" });
+    input.providerOptions = { antigravity: { [INPUT_OPTION]: token } };
+    input.tools = [{ type: "function", name: "fixture_lookup", inputSchema: { type: "object" } }];
+    Object.defineProperty(input, Symbol.for("@opencode/plugin/tool-settlement"), { value: true });
+    const reader = (await model.doStream(input)).stream.getReader();
+    while (!(await reader.read()).done) { /* Drain the stream. */ }
+  }
+  expect(seen).toEqual([guidance, undefined]);
+});
+
 test("only a capable host gets native calls, with text closed before the tool", async () => {
   const seen: string[][] = [];
   const model = createLanguageModel("m", {

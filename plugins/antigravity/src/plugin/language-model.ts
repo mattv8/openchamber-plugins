@@ -493,11 +493,13 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
             }
           };
           const capable = Object.getOwnPropertyDescriptor(options, Symbol.for("@opencode/plugin/tool-settlement"))?.value === true;
+          const guidance = capable ? selectedInput.guidance?.() : undefined;
           const request: TurnRequest = {
             sessionID, agent, slug: resolved, prompt: selectedInput.parts,
             ...(selectedInput.continuity ? { continuity: selectedInput.continuity } : {}),
             ...(selectedInput.previousPlan && agent === "build" ? { previousPlan: selectedInput.previousPlan } : {}),
             ...(capable ? { native: {
+              ...(guidance ? { guidance } : {}),
               tools: (options.tools ?? []).filter(tool => tool.type === "function"),
               emit(part) {
                 if (cancelled || ended || signal.aborted) throw new Error("Antigravity turn ended");
