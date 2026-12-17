@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider";
 import { join } from "node:path";
-import { AGENT_HEADER, createLanguageModel as createModel, createRenderer, formatToolResult, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, MISSING_AGENT_MESSAGE, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER, toFinishReason, toUsage } from "../src/plugin/language-model.js";
+import { AGENT_HEADER, createLanguageModel as createModel, createRenderer, formatToolResult, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, MISSING_AGENT_MESSAGE, NO_INPUT_NOTICE, PARTIAL_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER, toFinishReason, toUsage } from "../src/plugin/language-model.js";
 import type { Dependencies } from "../src/plugin/language-model.js";
 import { DeliveryNotRecorded, TurnDeclined } from "../src/plugin/types.js";
 import type { PromptPart, SessionLayer, SubmittedInput, TurnObserver, TurnResult } from "../src/plugin/types.js";
@@ -180,6 +180,22 @@ test("refuses side requests before invoking the session", async () => {
   }
   expect(count).toBe(0);
   expect(takes).toBe(0);
+});
+
+test("only a compaction request consumes its session's recorded refusal", async () => {
+  const refusals = new Map([["s", "specific refusal"]]);
+  const model = createLanguageModel("model", {
+    groups: () => [], run: async () => turn,
+    takeCompactionRefusal: (sessionID) => {
+      const refusal = refusals.get(sessionID);
+      refusals.delete(sessionID);
+      return refusal;
+    },
+  });
+  await expect(model.doStream(options({ [KIND_HEADER]: "title", [SESSION_HEADER]: "s" }))).rejects.toThrow(REFUSAL_MESSAGE);
+  await expect(model.doStream(options({ [KIND_HEADER]: "compaction", [SESSION_HEADER]: "other" }))).rejects.toThrow(REFUSAL_MESSAGE);
+  await expect(model.doStream(options({ [KIND_HEADER]: "compaction", [SESSION_HEADER]: "s" }))).rejects.toThrow("specific refusal");
+  await expect(model.doStream(options({ [KIND_HEADER]: "compaction", [SESSION_HEADER]: "s" }))).rejects.toThrow(REFUSAL_MESSAGE);
 });
 
 test("stream uses only the one-time submitted input", async () => {
@@ -553,6 +569,28 @@ test("fresh conversation notice requires earlier history", async () => {
       parts.push(result.value);
     }
     expect(parts.some((part) => part.type === "text-delta" && part.delta.includes(FRESH_NOTICE))).toBe(expected);
+  }
+});
+
+test("partial history chooses the notice according to what was included", async () => {
+  for (const [state, includes, partial, expected] of [
+    ["fresh", true, true, PARTIAL_NOTICE],
+    ["continued", true, true, PARTIAL_NOTICE],
+    ["fresh", false, true, FRESH_NOTICE],
+    ["continued", false, true, PARTIAL_NOTICE],
+    ["resumed", false, true, PARTIAL_NOTICE],
+    ["fresh", true, false, undefined],
+  ] as const) {
+    const model = createLanguageModel("m", { groups: () => [], run: async (_request, observer) => {
+      observer.onConversation(state, includes, partial);
+      observer.onUpdate({ kind: "message", text: "answer" });
+      return turn;
+    } });
+    const { stream } = await model.doStream(options({ [KIND_HEADER]: "primary", [SESSION_HEADER]: "s" }));
+    const parts = await Array.fromAsync(stream);
+    const notices = parts.filter(part => part.type === "text-delta").map(part => part.delta).join("");
+    expect(notices.includes(PARTIAL_NOTICE)).toBe(expected === PARTIAL_NOTICE);
+    expect(notices.includes(FRESH_NOTICE)).toBe(expected === FRESH_NOTICE);
   }
 });
 

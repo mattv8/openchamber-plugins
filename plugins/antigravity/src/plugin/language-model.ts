@@ -19,6 +19,7 @@ export const NO_INPUT_NOTICE = "_Antigravity only answers messages you send. It 
 export const PAGE_FAILURE_NOTICE = "_Page answer delivery could not be confirmed. Please resend if needed._";
 export const REFUSAL_MESSAGE = "Antigravity models only answer chat messages. Pick a different Small Model in Settings → Sessions.";
 export const FRESH_NOTICE = "_Antigravity has not seen the earlier messages in this session. Repeat anything it needs to know._";
+export const PARTIAL_NOTICE = "_Antigravity received only part of the earlier conversation in this session. Repeat anything it needs to know._";
 export const DECLINED_NOTICE = "_Stopped because a permission request was declined._";
 export const TOOL_RESULT_LIMIT = 20_000;
 const CUT_NOTICE = `[Output cut at ${TOOL_RESULT_LIMIT.toLocaleString("en-US")} characters]`;
@@ -37,6 +38,7 @@ export interface Dependencies {
   readonly directory?: string;
   readonly canShowTodos?: (agent: string, sessionID: string) => Promise<boolean>;
   readonly carriedContextTokens?: (sessionID: string) => number | undefined;
+  readonly takeCompactionRefusal?: (sessionID: string) => string | undefined;
   readonly run: SessionLayer["run"];
   readonly groups: () => readonly ModelGroup[];
   /** The submitted input offered for this session under this token; undefined when missing, unknown, taken, or offered for another session. */
@@ -403,7 +405,10 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
       const headers = options.headers ?? {};
       const sessionID = headers[SESSION_HEADER];
       // Side requests must never open an agent conversation.
-      if (headers[KIND_HEADER] !== "primary" || !sessionID) throw new Error(REFUSAL_MESSAGE);
+      if (headers[KIND_HEADER] !== "primary" || !sessionID) {
+        const refusal = headers[KIND_HEADER] === "compaction" && sessionID ? dependencies.takeCompactionRefusal?.(sessionID) : undefined;
+        throw new Error(refusal ?? REFUSAL_MESSAGE);
+      }
       const agent = headers[AGENT_HEADER];
       if (!agent) throw new Error(MISSING_AGENT_MESSAGE);
       const settings = options.providerOptions?.[PROVIDER_ID];
@@ -523,10 +528,12 @@ export function createLanguageModel(modelID: string, dependencies: Dependencies)
               }
               return parts;
             } } : {}),
-            onConversation(state, includesPlan) {
-              if (!cancelled && !ended && state === "fresh" && !includesPlan && hasEarlierTurns(options)) {
+            onConversation(state, includesPlan, partial) {
+              const notice = partial && (includesPlan || state !== "fresh") ? PARTIAL_NOTICE :
+                state === "fresh" && !includesPlan && (partial || hasEarlierTurns(options)) ? FRESH_NOTICE : undefined;
+              if (!cancelled && !ended && notice) {
                 try {
-                  emit([{ type: "text-start", id: "fresh-notice" }, { type: "text-delta", id: "fresh-notice", delta: `${FRESH_NOTICE}\n\n` }, { type: "text-end", id: "fresh-notice" }]);
+                  emit([{ type: "text-start", id: "fresh-notice" }, { type: "text-delta", id: "fresh-notice", delta: `${notice}\n\n` }, { type: "text-end", id: "fresh-notice" }]);
                 } catch (error) {
                   fail(error);
                 }

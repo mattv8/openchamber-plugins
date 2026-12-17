@@ -7,6 +7,7 @@ import { protectBridgedPages } from "./bridged-pages.js";
 import { captureToolGuidance } from "./bridge/guidance.js";
 import { groupModels, parseCachedModels, PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "./catalog.js";
 import { createConversationStore } from "./conversation-store.js";
+import { historyEntries } from "./continuity/history.js";
 import { continuity, forgetCheckpoint } from "./continuity/turn.js";
 import { capWindow, createContextTracker, DEFAULT_CONTEXT_WINDOW, fillLimit, isUsableWindow, parseStoredWindows, reportedContextTokens } from "./context-window.js";
 import type { Plugin, PluginContext, ProviderEditor, Registration } from "./host.js";
@@ -17,7 +18,7 @@ import { createPermissionBridge } from "./permission-bridge.js";
 import { createPageAnswers } from "./page-answers.js";
 import { allowsTodos, isReadOnly } from "./permission/policy.js";
 import { createProviderConnection, type ProviderConnection } from "./provider-connection.js";
-import { localCompactionSummary, localTitle } from "./side-requests.js";
+import { LOCAL_SUMMARY_KEY, LOCAL_SUMMARY_VERSION, localCompactionSummary, localTitle } from "./side-requests.js";
 import { AgentFailure, DeliveryNotRecorded, type AgentModel, type SessionLayer, type SubmittedInput } from "./types.js";
 import { createInputRegistry, createOutbox, firstSubmittedText, interruptedSteeringIDs, pageCandidates, previousPlan, storedList, submittedInput, type InputRegistry, type Outbox, type RequestMessage } from "./user-input.js";
 import { PLUGIN_VERSION } from "./version.js";
@@ -26,6 +27,8 @@ const PLUGIN_ID = "openchamber.antigravity";
 const MODELS_KEY = "models";
 const WINDOWS_KEY = "contextWindows";
 const SESSION_DELETED = "session.deleted";
+const COMPACTION_READ_REFUSAL = "Antigravity could not read this session, so it was not compacted. Try again.";
+const COMPACTION_COVERAGE_REFUSAL = "Antigravity cannot compact this session because part of it is only available to another provider. Switch models to compact.";
 const SESSION_MOVED = "session.moved";
 const SAVE_FAILED_MESSAGE = "Could not save the Antigravity model list.";
 const SAVE_WINDOWS_FAILED_MESSAGE = "Could not save the Antigravity context windows.";
@@ -60,6 +63,7 @@ interface InputState {
   readonly registry: InputRegistry;
   readonly outbox: Outbox;
   readonly context: ReturnType<typeof createContextTracker>;
+  readonly compactionRefusals: Map<string, string>;
 }
 
 interface Discovery {
@@ -169,6 +173,11 @@ async function storedRecords(ctx: PluginContext, sessionID: string): Promise<unk
   }
 }
 
+function coversCompactionRequest(records: readonly unknown[], messages: readonly RequestMessage[]): boolean {
+  const ids = new Set(records.flatMap((record) => typeof record === "object" && record !== null && "id" in record && typeof record.id === "string" ? [record.id] : []));
+  return messages.every((message) => (message.role !== "user" && message.role !== "assistant") || typeof message.id !== "string" || ids.has(message.id));
+}
+
 async function submittedFor(ctx: PluginContext, outbox: Outbox, event: { sessionID: string; messages: readonly RequestMessage[] }, remaining: number): Promise<SubmittedInput | undefined> {
   const { sessionID, messages } = event;
   let pending: readonly string[];
@@ -228,6 +237,11 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
         languageModel: (modelID) => createLanguageModel(modelID, {
           run: createModelRun(layer, state, inputs, saveWindow, modelID, connection),
           carriedContextTokens: (sessionID) => carriedTokens(state, inputs, sessionID),
+          takeCompactionRefusal: (sessionID) => {
+            const refusal = inputs.compactionRefusals.get(sessionID);
+            inputs.compactionRefusals.delete(sessionID);
+            return refusal;
+          },
           directory: ctx.location.directory,
           groups: () => state.groups,
           takeInput: (token, sessionID) => inputs.registry.take(token, sessionID),
@@ -270,8 +284,22 @@ function registerHooks(ctx: PluginContext, state: ProviderState, layer: SessionL
     () => ctx.session.hook("title", async (input) => {
       if (state.owned) input.result = localTitle(input.messages, firstSubmittedText(await storedRecords(ctx, input.sessionID)));
     }, HOOK_SCOPE),
-    () => ctx.session.hook("compaction", (input) => {
-      if (state.owned) input.result = { summary: localCompactionSummary(input.messages) };
+    () => ctx.session.hook("compaction", async (input) => {
+      if (state.owned) {
+        inputs.compactionRefusals.delete(input.sessionID);
+        const records = await storedRecords(ctx, input.sessionID);
+        const list = storedList(records);
+        if (!list) {
+          inputs.compactionRefusals.set(input.sessionID, COMPACTION_READ_REFUSAL);
+          return;
+        }
+        if (!coversCompactionRequest(list, input.messages)) {
+          inputs.compactionRefusals.set(input.sessionID, COMPACTION_COVERAGE_REFUSAL);
+          return;
+        }
+        const { entries } = historyEntries(list, input.messages);
+        input.result = { summary: localCompactionSummary(entries), metadata: { [LOCAL_SUMMARY_KEY]: LOCAL_SUMMARY_VERSION } };
+      }
     }, HOOK_SCOPE),
     () => ctx.session.hook("retry", (input) => {
       // Replaying a turn would run the agent's tools a second time.
@@ -295,6 +323,7 @@ async function retireSessions(events: AsyncIterator<{ readonly type: string; rea
     if (sessionID === undefined) continue;
     inputs.registry.forget(sessionID);
     inputs.context.forget(sessionID);
+    inputs.compactionRefusals.delete(sessionID);
     // Each store orders its own work per session. Keep the event feed moving if storage stalls.
     void quietly(() => layer.remove(sessionID));
     if (next.value.type === SESSION_DELETED) {
@@ -410,7 +439,7 @@ async function setup(ctx: PluginContext, runtime: PluginRuntime): Promise<(() =>
     store: createConversationStore(ctx.storage, ctx.location.directory),
     onModels: createModelSink(ctx, state, runtime.warn, connection),
   });
-  const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker() };
+  const inputs: InputState = { registry: createInputRegistry(), outbox: createOutbox(ctx.storage), context: createContextTracker(), compactionRefusals: new Map() };
   const discovery = createDiscovery(layer, state, runtime, connection);
   const saveWindow = createWindowSink(ctx, state, runtime.warn);
 

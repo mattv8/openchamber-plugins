@@ -1,12 +1,14 @@
 import { expect, test } from "bun:test";
-import { localCompactionSummary, localTitle } from "../src/plugin/side-requests.js";
+import { LOCAL_SUMMARY_KEY, LOCAL_SUMMARY_VERSION, localCompactionSummary, localTitle } from "../src/plugin/side-requests.js";
+import { historyEntries, historyResource } from "../src/plugin/continuity/history.js";
+import { PROVIDER_ID } from "../src/plugin/catalog.js";
 
 test("title and summary use visible local message text", () => {
   const messages = [{ role: "user", content: [{ type: "text", text: "First   line\nnext" }] }, { role: "assistant", content: [{ type: "text", text: "Reply" }] }];
   expect(localTitle(messages)).toBe("First line");
   expect(localTitle([])).toBe("Untitled session");
-  expect(localCompactionSummary(messages)).toContain("User: First line next\nAssistant: Reply");
-  expect(localCompactionSummary([{ role: "user", content: null }])).not.toContain("User:");
+  expect(localCompactionSummary([{ role: "user", text: "First   line\nnext" }, { role: "assistant", text: "Reply" }])).toContain("User: First line next\nAssistant: Reply");
+  expect(localCompactionSummary([{ role: "user", text: "" }])).not.toContain("User:");
 });
 
 test("titles obey line and length limits", () => {
@@ -18,15 +20,36 @@ test("titles obey line and length limits", () => {
 });
 
 test("summary keeps the last 40 messages in order, skips empty text and truncates", () => {
-  const messages = Array.from({ length: 42 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", content: [{ text: `item-${i}` }] }));
-  const summary = localCompactionSummary(messages);
+  const messages = Array.from({ length: 42 }, (_, i) => ({ role: (i % 2 ? "assistant" : "user") as "assistant" | "user", text: `item-${i}` }));
+  const summary = localCompactionSummary([{ role: "summary", text: "earlier" }, ...messages, { role: "tool", text: "ignored" }]);
   expect(summary).not.toContain("item-0\n");
   expect(summary).not.toContain("item-1\n");
-  expect(summary.split("\n").slice(1)).toEqual(messages.slice(-40).map((message) => `${message.role === "user" ? "User" : "Assistant"}: ${message.content[0]?.text}`));
-  expect(localCompactionSummary([{ role: "user", content: [{ text: "x".repeat(600) }] }, { role: "assistant", content: [] }]).split("\n")).toEqual([
-    "Compacting does not shrink Antigravity's own context. This summary lists the visible messages.",
+  expect(summary.split("\n").slice(1)).toEqual(["Earlier summary: earlier", ...messages.slice(-40).map((message) => `${message.role === "user" ? "User" : "Assistant"}: ${message.text}`)]);
+  expect(localCompactionSummary([{ role: "summary", text: "s".repeat(4100) }, { role: "user", text: "x".repeat(600) }, { role: "assistant", text: "" }]).split("\n")).toEqual([
+    "Antigravity continues from this summary of the visible messages.",
+    `Earlier summary: ${"s".repeat(4000)}`,
     `User: ${"x".repeat(500)}`,
   ]);
+});
+
+test("compaction round trip carries only verified visible conversation", () => {
+  const checkpoint = (summary: string, recent = "") => `<conversation-checkpoint>\n<summary>\n${summary}\n</summary>\n${recent}</conversation-checkpoint>`;
+  const text = (id: string, role: string, value: string) => ({ id, role, content: [{ type: "text", text: value }] });
+  const records = [
+    { id: "c", type: "compaction", status: "completed", summary: "earlier visible", metadata: { recent: "recent marker" } },
+    { id: "u", type: "user", text: "visible user" },
+    { id: "a", type: "assistant", content: [{ type: "reasoning", text: "private reasoning" }, { type: "text", text: "visible reply" }] },
+    { id: "s", type: "synthetic", text: "synthetic marker" },
+    { id: "k", type: "skill", text: "skill marker" },
+    { id: "sh", type: "shell", text: "shell marker" },
+  ];
+  const messages = [text("c", "user", checkpoint("earlier visible", "<recent-context>recent marker</recent-context>\n")), text("u", "user", "visible user"),
+    { id: "a", role: "assistant", content: [{ type: "reasoning", text: "private reasoning" }, { type: "text", text: "visible reply" }] },
+    text("s", "user", "synthetic marker"), text("k", "user", "skill marker"), text("sh", "user", "shell marker")];
+  const summary = localCompactionSummary(historyEntries(records, messages).entries);
+  const result = historyResource([{ id: "new", type: "compaction", status: "completed", summary, metadata: { [LOCAL_SUMMARY_KEY]: LOCAL_SUMMARY_VERSION }, model: { providerID: PROVIDER_ID } }], [text("new", "user", checkpoint(summary))], 10000);
+  for (const visible of ["visible user", "visible reply", "earlier visible"]) expect(result.resource).toContain(visible);
+  for (const excluded of ["private reasoning", "synthetic marker", "skill marker", "shell marker", "recent marker"]) expect(result.resource).not.toContain(excluded);
 });
 
 test("title unwraps generated prompts and prefers submitted text", () => {

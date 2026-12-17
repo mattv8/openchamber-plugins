@@ -10,8 +10,9 @@ import { AUTH_REQUIRED_HINT, EXITED_HINT, NOT_FOUND_HINT } from "../src/plugin/a
 import { PROVIDER_ID, PROVIDER_NAME, PROVIDER_PACKAGE, SDK_PACKAGE, toModelInfo, type ModelGroup } from "../src/plugin/catalog.js";
 import type { ModelInfo } from "../src/plugin/host.js";
 import { DEFAULT_CONTEXT_WINDOW } from "../src/plugin/context-window.js";
-import { AGENT_HEADER, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
+import { AGENT_HEADER, FRESH_NOTICE, INPUT_OPTION, KIND_HEADER, NO_INPUT_NOTICE, PARTIAL_NOTICE, REFUSAL_MESSAGE, SESSION_HEADER } from "../src/plugin/language-model.js";
 import { createPlugin, type PluginRuntime } from "../src/plugin/setup.js";
+import { LOCAL_SUMMARY_KEY, LOCAL_SUMMARY_VERSION } from "../src/plugin/side-requests.js";
 import { createSteering, type SteeringHandler } from "../src/plugin/steering.js";
 import { DeliveryNotRecorded, type AgentModel } from "../src/plugin/types.js";
 import { createFakeContext, type FakeContext, type SessionHookInput } from "./support/fake-context.js";
@@ -691,6 +692,7 @@ test("leaves another plugin's antigravity provider and its hooks untouched", asy
   expect(headers.headers).toEqual({});
   const title = await fake.fireSession("title", request([requestMessage("m", "user", "Fix the parser")]));
   expect(title.result).toBeUndefined();
+  fake.setStoredRecords(SESSION_ID, [{ id: "m", type: "user", text: "Fix the parser" }]);
   const compaction = await fake.fireSession("compaction", { ...request([requestMessage("m", "user", "Fix the parser")]), agent: "build", tools: {} });
   expect(compaction.result).toBeUndefined();
   const retry = await fake.fireSession("retry", { sessionID: SESSION_ID, agent: "build", model: MODEL_REF, error: new Error("boom"), attempt: 1, decision: { retry: true, delay: 1000 } });
@@ -827,6 +829,23 @@ test.each(["oversized", "unsupported"])("a %s report leaves a simultaneous user 
   const parts = await runTurn(model, await turnFor(fake, token), userPrompt("new instruction"));
   expect(textOf(parts)).toContain("background result");
   expect(promptRecord(await readRecords(logPath))?.params.prompt).toEqual([{ type: "text", text: "new instruction" }]);
+});
+
+test("an omitted oversized report does not consume the history budget", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "submission");
+  const report = "report".repeat(30000);
+  const prior = { id: "prior", type: "assistant", model: OTHER_MODEL, finish: "stop", content: [{ type: "text", text: "earlier answer" }] };
+  fake.setStoredRecords(SESSION_ID, [prior, { id: "submission", type: "user", text: "new instruction" },
+    { id: "report", type: "synthetic", text: report, metadata: { source: "subagent", childID: "child" } }]);
+  const event = { ...request([requestMessage("prior", "assistant", "earlier answer"), requestMessage("submission", "user", "new instruction"), requestMessage("report", "user", report)]), agent: "build", tools: {} };
+  Object.defineProperty(event, Symbol.for("@opencode/plugin/background-delivery"), { value: () => ["report"] });
+  const token = (await fake.fireSession("context", event)).options[INPUT_OPTION];
+  if (typeof token !== "string") throw new Error("Missing input token");
+  const result = await runTurn(model, await turnFor(fake, token), userPrompt("new instruction"));
+  expect(textOf(result)).toContain("background result");
+  expect(historyParts(promptRecord(await readRecords(logPath)))[0]?.resource?.text).toContain("earlier answer");
 });
 
 test.each([true, false])("a report and Build approval respect the outbox and verified plan, failed read: %s", async failed => {
@@ -1011,8 +1030,8 @@ test("a sent prompt is not sent again, also after a restart over the same storag
   expect(await promptCount(second.logPath)).toBe(1);
 });
 
-test("a revert that removes the confirmed reply cannot reuse stale agent history", async () => {
-  const { fake, logPath } = await start({ cache: CACHE });
+test("a revert that removes the confirmed reply opens a fresh conversation", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
   const model = await openModel(fake);
   const records = [
     { id: "msg-a", type: "user", text: "A-TEXT" },
@@ -1029,10 +1048,13 @@ test("a revert that removes the confirmed reply cannot reuse stale agent history
     requestMessage("msg-a", "user", "A-TEXT"),
     requestMessage("msg-c", "user", "C-TEXT"),
   ]);
-  await expect(runTurn(model, reverted, userPrompt("c"))).rejects.toThrow("could not verify");
+  const result = await runTurn(model, reverted, userPrompt("c"));
   const prompts = promptRecords(await readRecords(logPath));
-  expect(prompts).toHaveLength(1);
-  expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-c"]);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]?.params.sessionId).not.toBe(prompts[1]?.params.sessionId);
+  expect(JSON.stringify(prompts[1]?.params)).toContain("A-TEXT");
+  expect(JSON.stringify(prompts[1]?.params)).not.toContain("B-TEXT");
+  expect(textOf(result)).toContain(PARTIAL_NOTICE);
 });
 
 test("a session that never submitted a prompt sends nothing, even with a stored user record in its slice", async () => {
@@ -1047,6 +1069,123 @@ function storedReply(id: string, parts: LanguageModelV3StreamPart[]) {
   const native = parts.find(part => part.type === "finish")?.providerMetadata?.antigravity;
   return { id, type: "assistant", model: MODEL_REF, native, finish: "stop", content: [{ type: "text", text: textOf(parts) }] };
 }
+
+function historyParts(prompt: LogRecord | undefined) {
+  const parts = prompt?.params.prompt as { type: string; resource?: { uri?: string; text?: string } }[];
+  return parts.filter(part => part.type === "resource" && part.resource?.uri === "openchamber://context/conversation-history.json");
+}
+
+test("compaction replaces a live binding and the next turn continues its replacement", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-a");
+  await runTurn(model, await offerTurn(fake, [TWO_RECORDS[0]], [TWO_MESSAGES[0]!]), userPrompt("A-TEXT"));
+  const summary = "Verified summary";
+  const checkpoint = `<conversation-checkpoint>\nold\n<summary>\n${summary}\n</summary>\n\n<recent-context>\nPRIVATE RECENT TEXT\n</recent-context>\n</conversation-checkpoint>`;
+  const compacted = { id: "compact", type: "compaction", status: "completed", summary, metadata: { keepID: "old", recent: "PRIVATE RECENT TEXT" } };
+  const reply = { id: "foreign", type: "assistant", model: OTHER_MODEL, finish: "stop", content: [{ type: "text", text: "later answer" }] };
+  const records = [compacted, reply, TWO_RECORDS[1]];
+  const messages = [requestMessage("compact", "user", checkpoint), requestMessage("foreign", "assistant", "later answer"), TWO_MESSAGES[1]!];
+  await submitPrompt(fake, "msg-b");
+  const second = await runTurn(model, await offerTurn(fake, records, messages), userPrompt("B-TEXT"));
+  let prompts = promptRecords(await readRecords(logPath));
+  expect(prompts[1]?.params.sessionId).not.toBe(prompts[0]?.params.sessionId);
+  const history = historyParts(prompts[1])[0]?.resource?.text ?? "";
+  expect(history).toContain(summary);
+  expect(history).toContain("later answer");
+  expect(history).not.toContain("PRIVATE RECENT TEXT");
+  expect(textOf(second)).toContain(PARTIAL_NOTICE);
+  const thirdRecord = { id: "msg-c", type: "user", text: "C-TEXT" };
+  await submitPrompt(fake, "msg-c");
+  const third = await runTurn(model, await offerTurn(fake, [...records, storedReply("local", second), thirdRecord], [
+    ...messages, requestMessage("local", "assistant", textOf(second)), requestMessage("msg-c", "user", "C-TEXT"),
+  ]), userPrompt("C-TEXT"));
+  prompts = promptRecords(await readRecords(logPath));
+  expect(prompts[2]?.params.sessionId).toBe(prompts[1]?.params.sessionId);
+  expect(historyParts(prompts[2])).toEqual([]);
+  expect(textOf(third)).not.toContain(PARTIAL_NOTICE);
+  expect(textOf(third)).not.toContain(FRESH_NOTICE);
+});
+
+test.each([false, true])("interrupted live turn continues safely after restart=%s", async restart => {
+  const first = await start({ cache: CACHE, agentMode: "embedded-context" });
+  let fake = first.fake;
+  let model = await openModel(fake);
+  const initial = { id: "msg-a", type: "user", text: "[slow]" };
+  await submitPrompt(fake, "msg-a");
+  const offered = await offerTurn(fake, [initial], [requestMessage("msg-a", "user", "[slow]")]);
+  const controller = new AbortController();
+  const { stream } = await model.doStream({ prompt: userPrompt("[slow]"), headers: offered.headers, providerOptions: offered.providerOptions, abortSignal: controller.signal });
+  const reader = stream.getReader();
+  let visible = "";
+  while (!visible) {
+    const next = await reader.read();
+    if (next.done) throw new Error("Slow prompt ended before updating");
+    if (next.value.type === "text-delta") visible += next.value.delta;
+  }
+  controller.abort();
+  await reader.read().catch(() => undefined);
+  await waitForLog(first.logPath, "cancellation", records => records.some(item => item.method === "session/cancel"));
+  if (restart) {
+    await first.cleanup?.();
+    const next = await start({ cache: CACHE, carry: fake, agentMode: "embedded-context" });
+    fake = next.fake;
+    model = await openModel(fake);
+  }
+  const interrupted = { id: "interrupted", type: "assistant", model: MODEL_REF, error: { type: "aborted", message: "Step interrupted" }, content: [{ type: "text", text: visible }] };
+  await submitPrompt(fake, "msg-b");
+  const result = await runTurn(model, await offerTurn(fake, [initial, interrupted, TWO_RECORDS[1]], [
+    requestMessage("msg-a", "user", "[slow]"), requestMessage("interrupted", "assistant", visible), TWO_MESSAGES[1]!,
+  ]), userPrompt("B-TEXT"));
+  const prompts = promptRecords(await readRecords(first.logPath));
+  if (!restart) {
+    expect(prompts[1]?.params.sessionId).toBe(prompts[0]?.params.sessionId);
+    expect(historyParts(prompts[1])).toEqual([]);
+    expect(textOf(result)).not.toContain(FRESH_NOTICE);
+    expect(textOf(result)).not.toContain(PARTIAL_NOTICE);
+  } else {
+    expect(prompts[1]?.params.sessionId).not.toBe(prompts[0]?.params.sessionId);
+    expect(historyParts(prompts[1])[0]?.resource?.text).toContain("[slow]");
+    expect(historyParts(prompts[1])[0]?.resource?.text).toContain(visible);
+  }
+});
+
+test("a failed first switch can be retried", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  const foreign = { id: "foreign", type: "assistant", model: OTHER_MODEL, finish: "stop", content: [{ type: "text", text: "other answer" }] };
+  const failed = { id: "failed", type: "assistant", model: MODEL_REF, error: { type: "aborted" }, content: [] };
+  const current = { id: "msg-c", type: "user", text: "C-TEXT" };
+  await submitPrompt(fake, "msg-b");
+  await submitPrompt(fake, "msg-c");
+  await runTurn(model, await offerTurn(fake, [TWO_RECORDS[0], foreign, TWO_RECORDS[1], failed, current], [
+    TWO_MESSAGES[0]!, requestMessage("foreign", "assistant", "other answer"), TWO_MESSAGES[1]!, requestMessage("failed", "assistant", ""), requestMessage("msg-c", "user", "C-TEXT"),
+  ]), userPrompt("C-TEXT"));
+  expect(historyParts(promptRecord(await readRecords(logPath)))[0]?.resource?.text).toContain("other answer");
+});
+
+test("failed tools and reasoning-only interrupted replies do not block history", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  const failed = { id: "failed", type: "assistant", model: OTHER_MODEL, content: [{ type: "tool", id: "tool", name: "shell", state: { status: "error" } }] };
+  const interrupted = { id: "interrupted", type: "assistant", model: OTHER_MODEL, error: {}, content: [{ type: "reasoning", text: "private" }] };
+  const completed = { id: "complete", type: "assistant", model: OTHER_MODEL, finish: "stop", content: [{ type: "text", text: "completed answer" }] };
+  await submitPrompt(fake, "msg-b");
+  const result = await runTurn(model, await offerTurn(fake, [TWO_RECORDS[0], failed, interrupted, completed, TWO_RECORDS[1]], [
+    TWO_MESSAGES[0]!, requestMessage("failed", "assistant", ""), requestMessage("complete", "assistant", "completed answer"), TWO_MESSAGES[1]!,
+  ]), userPrompt("B-TEXT"));
+  expect(historyParts(promptRecord(await readRecords(logPath)))[0]?.resource?.text).toContain("completed answer");
+  expect(textOf(result)).not.toContain(FRESH_NOTICE);
+  expect(textOf(result)).not.toContain(PARTIAL_NOTICE);
+});
+
+test("shell records and unanswered user messages do not block history", async () => {
+  const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
+  const model = await openModel(fake);
+  await submitPrompt(fake, "msg-b");
+  await runTurn(model, await offerTurn(fake, [TWO_RECORDS[0], { id: "shell", type: "shell", text: "command" }, TWO_RECORDS[1]], TWO_MESSAGES), userPrompt("B-TEXT"));
+  expect(historyParts(promptRecord(await readRecords(logPath)))[0]?.resource?.text).toContain("A-TEXT");
+});
 
 test("switching from plan to build on the same model continues the existing conversation", async () => {
   const { fake, logPath } = await start({ cache: CACHE });
@@ -1121,21 +1260,37 @@ test.each([
     ...userPrompt(approval),
   ]);
   const log = await readRecords(logPath);
-  const prompt = promptRecord(log)?.params.prompt as { type: string; text?: string; resource?: { text?: string } }[];
+  const prompt = promptRecord(log)?.params.prompt as { type: string; text?: string; resource?: { uri?: string; text?: string } }[];
   const sent = JSON.stringify(prompt);
   expect(prompt.filter((part) => part.type === "text").map((part) => part.text)).toEqual([approval]);
-  for (const forbidden of ["HISTORIC USER INPUT", "PRIVATE REASONING", "PRIVATE TOOL ARGUMENT", "old-user-id", "old-assistant-id", "external-private-id", FORK_SESSION_ID]) {
+  for (const forbidden of ["PRIVATE REASONING", "PRIVATE TOOL ARGUMENT", "old-user-id", "old-assistant-id", "external-private-id", FORK_SESSION_ID]) {
     expect(sent).not.toContain(forbidden);
   }
   expect(log.some((record) => record.method === "session/resume" && record.params.sessionId === "external-private-id")).toBe(false);
   const resources = prompt.filter((part) => part.type === "resource");
   if (includePlan) {
+    expect(sent).not.toContain("HISTORIC USER INPUT");
     expect(textOf(parts)).not.toContain(FRESH_NOTICE);
+    expect(textOf(parts)).toContain(PARTIAL_NOTICE);
     expect(resources).toHaveLength(1);
     expect(resources[0]?.resource?.text).toBe(plan);
-  } else {
+  } else if (_description === "no embedded context capability") {
+    expect(sent).not.toContain("HISTORIC USER INPUT");
     expect(resources).toEqual([]);
     expect(textOf(parts)).toContain(FRESH_NOTICE);
+  } else {
+    expect(resources).toHaveLength(1);
+    expect(resources[0]?.resource?.uri).toBe("openchamber://context/conversation-history.json");
+    const history = resources[0]?.resource?.text ?? "";
+    expect(history).toContain("HISTORIC USER INPUT");
+    if (_description === "filtered plan") {
+      expect(history).not.toContain(plan);
+      expect(JSON.parse(history).incomplete).toBe(true);
+      expect(textOf(parts)).toContain(PARTIAL_NOTICE);
+    } else {
+      expect(history).toContain(plan);
+      expect(textOf(parts)).not.toContain(FRESH_NOTICE);
+    }
   }
 });
 
@@ -1250,11 +1405,50 @@ test("title and compaction are answered locally and side requests never reach th
   const model = await openModel(fake);
   const title = await fake.fireSession("title", request([requestMessage("m", "user", "Fix the parser\nwith details")]));
   expect(title.result).toBe("Fix the parser");
+  fake.setStoredRecords(SESSION_ID, [{ id: "m", type: "user", text: "Fix the parser" }]);
   const compaction = await fake.fireSession("compaction", { ...request([requestMessage("m", "user", "Fix the parser")]), agent: "build", tools: {} });
   expect(compaction.result?.summary).toContain("User: Fix the parser");
+  expect(compaction.result?.metadata).toEqual({ [LOCAL_SUMMARY_KEY]: LOCAL_SUMMARY_VERSION });
   const headers = { [KIND_HEADER]: "title", [SESSION_HEADER]: SESSION_ID };
   await expect(model.doStream({ prompt: userPrompt("summarize"), headers })).rejects.toThrow(REFUSAL_MESSAGE);
   expect(promptRecord(await readRecords(logPath))).toBeUndefined();
+});
+
+test("compaction refuses missing or unreadable records and uncovered request messages", async () => {
+  const { fake } = await start({ cache: CACHE });
+  const model = await openModel(fake);
+  const input = (): SessionHookInput<"compaction"> => ({ ...request([requestMessage("m", "user", "visible")]), agent: "build", tools: {} });
+  const stream = () => model.doStream({ prompt: userPrompt("summarize"), headers: { [KIND_HEADER]: "compaction", [SESSION_HEADER]: SESSION_ID } });
+  const failed = input();
+  fake.failContextReads(true);
+  await fake.fireSession("compaction", failed);
+  expect(failed.result).toBeUndefined();
+  await expect(stream()).rejects.toThrow("Antigravity could not read this session, so it was not compacted. Try again.");
+  await expect(stream()).rejects.toThrow(REFUSAL_MESSAGE);
+  fake.failContextReads(false);
+  fake.setStoredRecords(SESSION_ID, { invalid: true });
+  const invalid = input();
+  await fake.fireSession("compaction", invalid);
+  expect(invalid.result).toBeUndefined();
+  await expect(stream()).rejects.toThrow("Antigravity could not read this session, so it was not compacted. Try again.");
+  fake.setStoredRecords(SESSION_ID, [{ id: "other", type: "user", text: "other" }]);
+  const uncovered = input();
+  await fake.fireSession("compaction", uncovered);
+  expect(uncovered.result).toBeUndefined();
+  await expect(stream()).rejects.toThrow("Antigravity cannot compact this session because part of it is only available to another provider. Switch models to compact.");
+  await expect(stream()).rejects.toThrow(REFUSAL_MESSAGE);
+  const missingAssistant: SessionHookInput<"compaction"> = { ...request([requestMessage("a", "assistant", "reply")]), agent: "build", tools: {} };
+  await fake.fireSession("compaction", missingAssistant);
+  expect(missingAssistant.result).toBeUndefined();
+  fake.setStoredRecords(SESSION_ID, [{ id: "m", type: "user", text: "visible" }]);
+  const successful = await fake.fireSession("compaction", input());
+  expect(successful.result?.summary).toContain("User: visible");
+  await expect(stream()).rejects.toThrow(REFUSAL_MESSAGE);
+  fake.failContextReads(true);
+  await fake.fireSession("compaction", input());
+  fake.emitEvent({ type: "session.deleted", data: { sessionID: SESSION_ID } });
+  await idle();
+  await expect(stream()).rejects.toThrow(REFUSAL_MESSAGE);
 });
 
 test("the title is the first submitted prompt, falling back to OpenCode's wrapper", async () => {
@@ -1480,7 +1674,7 @@ test("a stored finish marker anchors just the intervening provider turn across r
   expect(last).not.toContain("changed decision");
 });
 
-test("a compacted first request cannot silently omit unseen turns or send recent text", async () => {
+test("a compacted first request warns and does not send recent text", async () => {
   const { fake, logPath } = await start({ cache: CACHE, agentMode: "embedded-context" });
   const model = await openModel(fake);
   await submitPrompt(fake, "msg-b");
@@ -1488,8 +1682,10 @@ test("a compacted first request cannot silently omit unseen turns or send recent
   const turn = await offerTurn(fake, [compacted, TWO_RECORDS[1]], [
     requestMessage("summary", "user", "private tool arguments"), TWO_MESSAGES[1]!,
   ]);
-  await expect(runTurn(model, turn, userPrompt("B-TEXT"))).rejects.toThrow("could not verify");
-  expect(await promptCount(logPath)).toBe(0);
+  const parts = await runTurn(model, turn, userPrompt("B-TEXT"));
+  expect(textOf(parts)).toStartWith(FRESH_NOTICE);
+  expect(await promptCount(logPath)).toBe(1);
+  expect(JSON.stringify(promptRecord(await readRecords(logPath))?.params)).not.toContain("private tool arguments");
 });
 
 test.each([true, false])("first use after another provider, embedded context: %s", async supported => {
@@ -1505,9 +1701,14 @@ test.each([true, false])("first use after another provider, embedded context: %s
     await run;
     expect(JSON.stringify(promptRecord(await readRecords(logPath))?.params.prompt)).toContain("prior answer");
   } else {
-    await expect(run).rejects.toThrow("cannot receive conversation history");
-    expect(await promptCount(logPath)).toBe(0);
-    expect(fake.storage.get(OUTBOX_KEY)).toEqual(["msg-b"]);
+    const parts = await run;
+    const prompts = promptRecords(await readRecords(logPath));
+    expect(prompts).toHaveLength(1);
+    const prompt = prompts[0]?.params.prompt as { type: string }[];
+    expect(prompt.filter(part => part.type === "resource")).toEqual([]);
+    expect(JSON.stringify(prompt)).not.toContain("prior answer");
+    expect(textOf(parts)).toContain(FRESH_NOTICE);
+    expect(fake.storage.get(OUTBOX_KEY)).not.toContain("msg-b");
   }
 });
 

@@ -126,8 +126,9 @@ export interface ConversationStore {
 export type ConversationState = "continued" | "resumed" | "fresh";
 export interface Continuity {
   readonly marker: string;
-  prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean; embedded?: boolean; verifiedPages?: boolean }): Promise<{
+  prepare(peer: { sessionId: string; generation: string | undefined; fresh: boolean; hasPlan: boolean; embedded?: boolean; verifiedPages?: boolean; held?: string }): Promise<{
     history: string | undefined;
+    partial: boolean;
     omittedBackground?: boolean;
     omittedInstruction?: PromptPart;
     claimBackground?(): boolean;
@@ -151,7 +152,7 @@ export interface TurnRequest {
   readonly prompt: readonly PromptPart[];
 }
 export interface TurnObserver {
-  onConversation(state: ConversationState, includesPlan?: boolean): void;
+  onConversation(state: ConversationState, includesPlan?: boolean, partial?: boolean): void;
   onUpdate(update: AgentUpdate): void;
   /**
    * Awaited once, after the model is set and immediately before the prompt is handed to the agent.
