@@ -1,8 +1,13 @@
+import type { Entry } from "./continuity/history.js";
+
 const TITLE_LIMIT = 60;
 const SUMMARY_MESSAGE_LIMIT = 40;
 const SUMMARY_TEXT_LIMIT = 500;
+const EARLIER_SUMMARY_LIMIT = 4000;
 const FALLBACK_TITLE = "Untitled session";
-const SUMMARY_INTRO = "Compacting does not shrink Antigravity's own context. This summary lists the visible messages.";
+const SUMMARY_INTRO = "Antigravity continues from this summary of the visible messages.";
+export const LOCAL_SUMMARY_KEY = "antigravitySummary";
+export const LOCAL_SUMMARY_VERSION = 1;
 const TITLE_ELLIPSIS = "…";
 
 type Message = { readonly role: string; readonly content: unknown };
@@ -70,12 +75,12 @@ export function localTitle(messages: readonly Message[], submitted?: string): st
   return `${truncate(firstLine, TITLE_LIMIT - TITLE_ELLIPSIS.length)}${TITLE_ELLIPSIS}`;
 }
 
-export function localCompactionSummary(messages: readonly Message[]): string {
-  const lines = messages.filter((message) => message.role === "user" || message.role === "assistant")
-    .slice(-SUMMARY_MESSAGE_LIMIT)
-    .flatMap((message) => {
-      const text = textOf(message.content).replace(/\s+/g, " ").trim();
-      return text ? [`${message.role === "user" ? "User" : "Assistant"}: ${truncate(text, SUMMARY_TEXT_LIMIT)}`] : [];
+export function localCompactionSummary(entries: readonly Entry[]): string {
+  const earlier = entries.find((entry) => entry.role === "summary");
+  const lines = entries.filter((entry) => entry.role === "user" || entry.role === "assistant")
+    .flatMap((entry) => {
+      const text = entry.text.replace(/\s+/g, " ").trim();
+      return text ? [`${entry.role === "user" ? "User" : "Assistant"}: ${truncate(text, SUMMARY_TEXT_LIMIT)}`] : [];
     });
-  return [SUMMARY_INTRO, ...lines].join("\n");
+  return [SUMMARY_INTRO, ...(earlier ? [`Earlier summary: ${truncate(earlier.text, EARLIER_SUMMARY_LIMIT)}`] : []), ...lines.slice(-SUMMARY_MESSAGE_LIMIT)].join("\n");
 }

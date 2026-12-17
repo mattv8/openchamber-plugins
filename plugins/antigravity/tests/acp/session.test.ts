@@ -5,6 +5,7 @@ import { AgentFailure } from "../../src/plugin/types.js";
 import { createSessionLayer } from "../../src/plugin/acp/session.js";
 import { createSteering, type SteeringHandler } from "../../src/plugin/steering.js";
 import { createConversationStore, noteConnection } from "../../src/plugin/conversation-store.js";
+import { ConversationLost } from "../../src/plugin/continuity/checkpoint.js";
 import type { PluginContext } from "../../src/plugin/host.js";
 
 function deferred<T>() {
@@ -83,6 +84,113 @@ function observer() {
 }
 async function tick() { await new Promise((resolve) => setTimeout(resolve, 0)); }
 const signal = () => new AbortController().signal;
+
+test.each([false, true])("lost continuity recovers on rotate=%s", async (rotate) => {
+  const { layer, connections, stored } = setup();
+  const first = layer.run(request("chat"), observer(), signal());
+  await tick();
+  const connection = connections[0]!;
+  connection.prompts[0]!.response.resolve(result);
+  await first;
+  if (rotate) Object.assign(connection, { canRebind: true, supportsHttp: true });
+  const fresh: boolean[] = [];
+  let replacedBridge: string | undefined;
+  const continuity = { marker: "turn", prepare: async (peer: { fresh: boolean }) => {
+    fresh.push(peer.fresh);
+    if (fresh.length === 1) {
+      replacedBridge = connection.server?.name;
+      throw new ConversationLost();
+    }
+    return { history: undefined, partial: false, remaining: 0, recordSteer: async () => {}, reserve: async () => async () => {} };
+  } };
+  const current = layer.run({
+    ...request("chat"), continuity,
+    ...(rotate ? { native: { tools: [{ type: "function" as const, name: "example", inputSchema: { type: "object" } }], emit() {} } } : {}),
+  }, observer(), signal());
+  await tick();
+  expect(fresh).toEqual([false, true]);
+  expect(connection.calls).toContain("close acp-1");
+  expect(stored.get("chat")).toBe("acp-2");
+  const prompt = connection.prompts[1]!;
+  if (rotate) {
+    const server = connection.server!;
+    expect(server.name).not.toBe(replacedBridge);
+    const response = await fetch(server.url, {
+      method: "POST", headers: { authorization: server.headers[0]!.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      signal: AbortSignal.timeout(2000),
+    });
+    expect(await response.json()).toHaveProperty("result");
+  }
+  prompt.input.onUpdate({ kind: "message", text: "answer" });
+  prompt.input.onUpdate({ kind: "message", text: "again" });
+  prompt.response.resolve(result);
+  await current;
+  await layer.close();
+});
+
+test("a second lost continuity error propagates without another retry", async () => {
+  const { layer, connections } = setup();
+  let attempts = 0;
+  const error = new ConversationLost();
+  const continuity = { marker: "turn", prepare: async () => { attempts++; throw error; } };
+  expect(await layer.run({ ...request("chat"), continuity }, observer(), signal()).catch(value => value)).toBe(error);
+  expect(attempts).toBe(2);
+  expect(connections[0]!.prompts).toHaveLength(0);
+  await layer.close();
+});
+
+test("recovery cannot remove a replacement binding while its old session closes", async () => {
+  const { layer, connections, stored } = setup();
+  const first = layer.run(request("chat"), observer(), signal());
+  await tick();
+  const connection = connections[0]!;
+  connection.prompts[0]!.response.resolve(result);
+  await first;
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  connection.closeSession = async (id) => {
+    connection.calls.push(`close ${id}`);
+    if (id === "acp-1") { entered.resolve(); await release.promise; }
+  };
+  const continuity = { marker: "turn", prepare: async () => { throw new ConversationLost(); } };
+  const lost = layer.run({ ...request("chat"), continuity }, observer(), signal()).catch(error => error);
+  await entered.promise;
+  await layer.remove("chat");
+  const replacement = layer.run(request("chat"), observer(), signal());
+  await tick();
+  const active = connections.at(-1)!;
+  active.prompts.at(-1)!.response.resolve(result);
+  await replacement;
+  const binding = stored.get("chat");
+  expect(binding).toBeDefined();
+  release.resolve();
+  expect(await lost).toMatchObject({ name: "AbortError" });
+  expect(stored.get("chat")).toBe(binding);
+  await layer.close();
+});
+
+test("held marker follows only the same live session and clears on removal", async () => {
+  const { layer, connections } = setup();
+  const seen: (string | undefined)[] = [];
+  const continuity = { marker: "turn", prepare: async (peer: { held?: string }) => {
+    seen.push(peer.held);
+    return { history: undefined, partial: false, remaining: 0, recordSteer: async () => {}, reserve: async () => async () => {} };
+  } };
+  const run = () => layer.run({ ...request("chat"), continuity }, observer(), signal());
+  const first = run(); await tick();
+  connections[0]!.prompts[0]!.response.resolve(result); await first;
+  const second = run(); await tick();
+  connections[0]!.prompts[1]!.response.resolve(result); await second;
+  connections[0]!.exit.resolve(); await tick();
+  const third = run(); await tick();
+  connections[1]!.prompts[0]!.response.resolve(result); await third;
+  await layer.remove("chat");
+  const fourth = run(); await tick();
+  connections.at(-1)!.prompts.at(-1)!.response.resolve(result); await fourth;
+  expect(seen).toEqual([undefined, "turn", undefined, undefined]);
+  await layer.close();
+});
 
 test("a failed page claim cannot dispatch an empty prompt", async () => {
   const { layer, connections } = setup();
@@ -818,7 +926,7 @@ test.each([1000, 1])("a live MCP directory respects the remaining context budget
   const connection = connections[0]!;
   Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining, recordSteer: async () => {}, reserve: async () => async () => {},
+    history: undefined, partial: false, remaining, recordSteer: async () => {}, reserve: async () => async () => {},
   }) };
   const turn = layer.run({ ...request("a"), continuity, native: {
     tools: [{ type: "function", name: "docs_lookup", inputSchema: { type: "object" } }],
@@ -931,7 +1039,7 @@ test("a subsequent turn without rebind refuses the previous relay", async () => 
   const connection = connections[0]!;
   Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+    history: undefined, partial: false, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
   }) };
   const input: TurnRequest = { ...request("a"), continuity, native: {
     tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
@@ -965,7 +1073,7 @@ test("a correction prompt cannot reuse the previous relay binding", async () => 
   const connection = connections[0]!;
   Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true });
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+    history: undefined, partial: false, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
   }) };
   const turn = layer.run({ ...request("a"), continuity, native: {
     tools: [{ type: "function", name: "example", inputSchema: { type: "object" } }],
@@ -1170,7 +1278,7 @@ test("a rebound relay advertises only the new turn's MCP identifiers", async () 
   const connection = connections[0]!;
   Object.assign(connection, { supportsHttp: true, supportsEmbeddedContext: true, canRebind: true });
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
+    history: undefined, partial: false, remaining: 1000, recordSteer: async () => {}, reserve: async () => async () => {},
   }) };
   const input = (name: string): TurnRequest => ({ ...request("a"), continuity, native: {
     tools: [{ type: "function", name, inputSchema: { type: "object" } }],
@@ -1263,7 +1371,7 @@ test("feedback prompts preserve the turn, deduplicate and aggregate results", as
 test("permission correction prompts do not register steering after the first prompt unregisters", async () => {
   const { layer, connections, permit, setAsk } = setup();
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining: 100, recordSteer: async () => {},
+    history: undefined, partial: false, remaining: 100, recordSteer: async () => {},
     reserve: async () => async () => {},
   }) };
   let registrations = 0;
@@ -1705,6 +1813,93 @@ test("abandonment releases the queue while storage removal is pending", async ()
   expect(stored.get("a")).toBe("acp-2");
 });
 
+test("lost continuity recovers a replacement while its binding is pending", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, string>();
+  const writes: string[] = [];
+  const removal = deferred<void>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async (id) => stored.get(id),
+      set: async (id, value) => { writes.push(value); stored.set(id, value); },
+      remove: async (id) => { await removal.promise; stored.delete(id); },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  let attempts = 0;
+  const continuity = { marker: "turn", prepare: async () => {
+    if (++attempts === 1) throw new ConversationLost();
+    return { history: undefined, partial: false, remaining: 0, recordSteer: async () => {}, reserve: async () => async () => {} };
+  } };
+  const next = layer.run({ ...request("a"), continuity }, observer(), signal());
+  await tick();
+  expect(attempts).toBe(2);
+  expect(connection.calls).toContain("close acp-2");
+  expect(connection.prompts[1]?.input.sessionId).toBe("acp-3");
+  connection.prompts[1]!.response.resolve(result);
+  await next;
+  removal.resolve();
+  await tick();
+  expect(writes).not.toContain("acp-2");
+  expect(stored.get("a")).toBe("acp-3");
+  await layer.close();
+});
+
+test("recovery removes a pending binding whose write was already in flight", async () => {
+  const connection = new FakeConnection();
+  const stored = new Map<string, string>();
+  const removal = deferred<void>();
+  const writing = deferred<void>();
+  const releaseWrite = deferred<void>();
+  const preparing = deferred<void>();
+  const failPrepare = deferred<void>();
+  const layer = createSessionLayer({
+    directory: "/repo", connect: async () => connection,
+    store: {
+      get: async id => stored.get(id),
+      set: async (id, value) => {
+        if (value === "acp-2") { writing.resolve(); await releaseWrite.promise; }
+        stored.set(id, value);
+      },
+      remove: async id => { await removal.promise; stored.delete(id); },
+    },
+    askPermission: async () => "allowed", onModels() {},
+  }, { cancelDeadlineMs: 5 });
+  const controller = new AbortController();
+  const first = layer.run(request("a"), observer(), controller.signal).catch((error: unknown) => error);
+  await tick(); controller.abort(); await first;
+  let attempts = 0;
+  const continuity = { marker: "turn", prepare: async () => {
+    if (++attempts === 1) {
+      preparing.resolve();
+      await failPrepare.promise;
+      throw new ConversationLost();
+    }
+    return { history: undefined, partial: false, remaining: 0, recordSteer: async () => {}, reserve: async () => async () => {} };
+  } };
+  const next = layer.run({ ...request("a"), continuity }, observer(), signal());
+  await preparing.promise;
+  removal.resolve();
+  await writing.promise;
+  failPrepare.resolve();
+  await tick();
+  expect(connection.calls).toContain("close acp-2");
+  expect(attempts).toBe(1);
+  releaseWrite.resolve();
+  await tick();
+  expect(attempts).toBe(2);
+  expect(connection.calls).not.toContain("resume acp-2");
+  expect(connection.prompts[1]?.input.sessionId).toBe("acp-3");
+  connection.prompts[1]!.response.resolve(result);
+  await next;
+  expect(stored.get("a")).toBe("acp-3");
+  await layer.close();
+});
+
 test("native rebind fails closed while replacement binding removal is pending", async () => {
   const connection = new FakeConnection();
   Object.assign(connection, { canRebind: true });
@@ -2085,6 +2280,7 @@ test("stop during checkpoint reservation rolls back only the unsent reservation"
   let rolledBack = false;
   const continuity = { marker: "turn", prepare: async () => ({
     history: undefined,
+    partial: false,
     remaining: 0,
     async recordSteer() {},
     async reserve() {
@@ -2107,7 +2303,7 @@ test("the session waits for steering finalization before completing", async () =
   const { layer, connections } = setup();
   const gate = deferred<void>();
   const continuity = { marker: "turn", prepare: async () => ({
-    history: undefined, remaining: 100, recordSteer: async () => {},
+    history: undefined, partial: false, remaining: 100, recordSteer: async () => {},
     reserve: async () => async () => {},
   }) };
   let finished = false;
@@ -2218,6 +2414,7 @@ test.each(["outbox", "checkpoint"] as const)("stop bounds a stuck steering %s wr
   });
   const continuity = { marker: "turn", prepare: async () => ({
     history: undefined, remaining: 1000,
+    partial: false,
     recordSteer: async () => { if (stuck === "checkpoint") await wait(); },
     reserve: async () => async () => {},
   }) };
